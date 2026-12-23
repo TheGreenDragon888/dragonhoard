@@ -132,14 +132,16 @@ additionally gates its auto-smelt on one read of every server's ore
 (`_auto_smelt_pass`) so idle servers cost nothing per tick.
 `MACHINES = ("furnace", "blast_furnace", "factory", "press", "scrapper")` —
 these five share uniform `server_config` column naming (`<machine>_level`,
-`_fees_collected`, `_max_queue`, `_fee_multiplier`, `_enhancement_level`)
+`_fees_collected`, `_queue_multiplier`, `_fee_multiplier`, `_enhancement_level`)
 and the `production_jobs` queue table, which is what lets `queue_room`,
 `apply_machine_upgrades`, etc. be one implementation instead of five. A sixth
 machine should follow this pattern: the blast furnace (1.3) needed nothing
 from this module but its entry in that tuple and its default fee (now
 `MACHINE_DEFAULT_FEES`). There is no per-server fee column any more: a fee is
 `machine_fee(machine, multiplier)`, the config.py default times the elected
-Treasurer's multiplier.
+Treasurer's multiplier. Nor a per-server queue cap (1.5.2): its base is
+`machine_queue_base(machine, multiplier)`, `MACHINE_DEFAULT_QUEUES` times the
+elected Mayor's multiplier (`/mayor queue`).
 
 What a machine COUNTS in is not uniform. Four of them count items; the blast
 furnace counts batches of `BLAST_FURNACE_BATCH_SIZE` items — in
@@ -170,11 +172,11 @@ same function for the same reason.
 
 **`utils/government.py` + `cogs/government.py`**: the server government (1.4),
 an elected Mayor and Treasurer. Admins have no say in it - that is why
-`/setup fee` is gone. Voting is Thursdays on the job board's America/Phoenix
+`/setup fee` and `/setup max_queue` are gone. Voting is Thursdays on the job board's America/Phoenix
 clock, counted at the midnight that ends it, both lazily by any government
 command and by an hourly loop that also pays bondholders. The rule the module
 keeps: **currency leaves the government only as a burn or a bond repayment**
-(and, since 1.6, as a dividend or share buyback, both burns into DragonCoin).
+(and, since 1.5.2, as a dividend or share buyback, both burns into DragonCoin).
 Its revenue (the Fee Share, the Market Tax and the Exchange Tax) is held, not burned, in
 `treasury` or `repayment_pool`, so
 `circulating_currency` counts both (the same argument as order escrow);
@@ -235,7 +237,7 @@ through `rate_cut` and held through `collect_revenue` like the Market Tax. A
 round trip in one server creates nothing; between servers currency moves at
 par, and the tax is a server's only lever on that. See docs/market.md section 2.
 
-**`utils/shares.py` + `cogs/shares.py`**: server shares (1.6). The government
+**`utils/shares.py` + `cogs/shares.py`**: server shares (1.5.2). The government
 sells shares for DragonCoin; every share is identical and owed
 `SHARE_REVENUE_PERCENT` of the server's revenue forever. The return is
 REVENUE, never GDP (GDP is a measurement; paying out of it would print

@@ -529,11 +529,47 @@ def effective_level(level: int, fees_collected: float) -> float:
     return level + min(1.0, max(0.0, (fees_collected - floor) / (ceiling - floor)))
 
 
+# How much one player may have queued on each machine per machine level, at a
+# queue multiplier of x1 - in the unit that machine counts in, so batches for
+# the blast furnace. The base every server's cap is a multiple of: there is no
+# per-server cap, only the Mayor's multiplier on this (1.5.2, /mayor queue).
+MACHINE_DEFAULT_QUEUES: dict[str, int] = {
+    "furnace": 25,
+    "blast_furnace": 5,
+    "factory": 5,
+    "press": 1,
+    "scrapper": 5,
+}
+
+# The multiples the Mayor may put on a machine's default queue cap. Whole
+# doublings from the default up, as the owner specified.
+QUEUE_MULTIPLIERS = (1, 2, 4, 8, 16)
+
+
+def machine_queue_base(machine: str, multiplier: int) -> int:
+    """`machine`'s per-user queue cap per machine level, on a server whose
+    Mayor has set its queue multiplier to `multiplier`. What is enforced is
+    this through effective_max_queue below."""
+    return MACHINE_DEFAULT_QUEUES[machine] * multiplier
+
+
+def nearest_queue_multiplier(machine: str, old_limit: int) -> int:
+    """The step in QUEUE_MULTIPLIERS closest to a cap an admin set with
+    /setup max_queue, which 1.5.2 removed. A cap exactly between two steps goes
+    to the larger, and one below the default to x1, the smallest there is. Only
+    the migration that moved those caps uses it (database/db.py)."""
+    default = MACHINE_DEFAULT_QUEUES[machine]
+    return min(
+        QUEUE_MULTIPLIERS,
+        key=lambda multiplier: (abs(multiplier * default - old_limit), -multiplier),
+    )
+
+
 def effective_max_queue(base: int, level: int, enhancement: int = 0) -> int:
-    """The per-user queue cap a machine actually enforces: the base a server
-    manager sets with /setup max_queue, multiplied by the machine's level and,
-    since 1.5, by its Infrastructure Enhancement multiplier (enhancement_speed:
-    x2 per enhancement).
+    """The per-user queue cap a machine actually enforces: its base
+    (machine_queue_base: the default times the Mayor's multiplier), multiplied
+    by the machine's level and, since 1.5, by its Infrastructure Enhancement
+    multiplier (enhancement_speed: x2 per enhancement).
 
     Every machine's throughput is linear in its level (furnace_rate and its
     siblings above), so its queue grows by the same factor. Without this a

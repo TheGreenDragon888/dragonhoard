@@ -138,17 +138,22 @@ def queue_field_name(items: int, jobs: int, wait_hours: float, unit: str = "item
     return f"Queue • {items:,} {item_word} / {jobs:,} {job_word} ({format_duration(wait_hours)} wait)"
 
 
-def queue_limit_field_value(base: int, level: int, unit: str = "item", enhancement: int = 0) -> str:
+def queue_limit_field_value(
+    default: int, level: int, unit: str = "item", enhancement: int = 0, multiplier: int = 1,
+) -> str:
     """The "Queue Limit" field on every infrastructure status embed.
 
     Shows the cap that is actually enforced, with the arithmetic underneath it.
-    The multiplication is otherwise invisible - a manager who set 5 with
-    /setup max_queue and is being allowed 15 has no way to tell that from a
-    bug - and spelling it out is also what advertises that levelling a machine
-    buys queue room as well as speed. Since 1.5 an Infrastructure Enhancement
-    multiplies it too (effective_max_queue), and gets its own factor here."""
-    effective = effective_max_queue(base, level, enhancement)
-    factors = [f"{base:,}"]
+    The multiplication is otherwise invisible - a player who knows the default
+    is 5 and is being allowed 15 has no way to tell that from a bug - and
+    spelling it out is also what advertises that levelling a machine buys queue
+    room as well as speed. Since 1.5 an Infrastructure Enhancement multiplies
+    it too (effective_max_queue), and since 1.5.2 so does the Mayor's
+    multiplier on the default; each gets its own factor here."""
+    effective = effective_max_queue(default * multiplier, level, enhancement)
+    factors = [f"{default:,}"]
+    if multiplier > 1:
+        factors.append(f"{multiplier:,} from the Mayor")
     if level > 1:
         factors.append(f"level {level:,}")
     if enhancement > 0:

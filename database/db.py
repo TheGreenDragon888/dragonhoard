@@ -514,13 +514,10 @@ class Database(_Executor):
                 # why its default dwarfs the furnace's - see config.py.
                 ("blast_furnace_level", "INTEGER NOT NULL DEFAULT 1"),
                 ("blast_furnace_fees_collected", "REAL NOT NULL DEFAULT 0.0"),
-                ("blast_furnace_max_queue", "INTEGER NOT NULL DEFAULT 5"),
                 ("press_fees_collected", "REAL NOT NULL DEFAULT 0.0"),
-                ("press_max_queue", "INTEGER NOT NULL DEFAULT 1"),
                 ("press_progress", "REAL NOT NULL DEFAULT 0.0"),
                 ("scrapper_level", "INTEGER NOT NULL DEFAULT 1"),
                 ("scrapper_fees_collected", "REAL NOT NULL DEFAULT 0.0"),
-                ("scrapper_max_queue", "INTEGER NOT NULL DEFAULT 5"),
                 # Mining slots, added in 1.3. Deliberately NOT a level column:
                 # the cap is summed on read from the columns already here
                 # (utils/db_helpers.py: slot_progress), which is what makes an
@@ -557,6 +554,8 @@ class Database(_Executor):
                     (f"{machine}_fee_multiplier", "REAL NOT NULL DEFAULT 1.0"),
                     (f"{machine}_fee_changed", "TEXT"),
                     (f"{machine}_enhancement_level", "INTEGER NOT NULL DEFAULT 0"),
+                    (f"{machine}_queue_multiplier", "INTEGER NOT NULL DEFAULT 1"),
+                    (f"{machine}_queue_changed", "TEXT"),
                 ]
             government_columns += [
                 ("tax_percent", "INTEGER NOT NULL DEFAULT 0"),
@@ -569,7 +568,7 @@ class Database(_Executor):
                 # ungoverned server, as for both rates above.
                 ("exchange_tax_percent", "REAL NOT NULL DEFAULT 0.0"),
                 ("exchange_tax_changed", "TEXT"),
-                # Server shares (1.6, utils/shares.py). No ceiling, no sale and
+                # Server shares (1.5.2, utils/shares.py). No ceiling, no sale and
                 # nothing set aside: a server with no shares, as every server
                 # is until its Treasurer allows some.
                 ("share_ceiling", "INTEGER NOT NULL DEFAULT 0"),
@@ -605,6 +604,7 @@ class Database(_Executor):
             for column, definition in government_columns:
                 if column not in config_columns:
                     conn.execute(f"ALTER TABLE server_config ADD COLUMN {column} {definition}")
+            self._migrate_max_queues_to_multipliers(conn, config_columns)
 
             # The rate each bond was sold under, read by the Market Tax's floor
             # until that floor was removed after 1.4.2. A plain add with a
@@ -628,7 +628,7 @@ class Database(_Executor):
             if "repaid_notice_key" not in bond_columns:
                 conn.execute("ALTER TABLE government_bonds ADD COLUMN repaid_notice_key TEXT")
 
-            # The shareholders' slice of each day's revenue (1.6). A plain add
+            # The shareholders' slice of each day's revenue (1.5.2). A plain add
             # with a default, introspection-gated. 0 is right for every day
             # already recorded: no server had shares before this shipped.
             revenue_columns = {
@@ -1315,6 +1315,42 @@ class Database(_Executor):
                     (container_type, effective_capacity(container_type)),
                 )
             conn.execute("PRAGMA user_version = 10")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    @classmethod
+    def _migrate_max_queues_to_multipliers(cls, conn: sqlite3.Connection, config_columns: set[str]):
+        """Turns each queue cap an admin set with /setup max_queue into the
+        nearest of the Mayor's multipliers (data/materials.py:
+        nearest_queue_multiplier), then drops the column it was in, for the
+        reason the per-server fee columns were dropped: a column nothing reads
+        would only invite somebody to read it (1.5.2).
+
+        `config_columns` is server_config's columns as they were read, so a
+        machine the database predates has nothing to convert and keeps the x1
+        its new column defaults to. Gated on introspection, since the drop is
+        visible in the schema, and in one transaction, so an interrupted run
+        leaves the old columns to be converted again."""
+        from data.materials import nearest_queue_multiplier
+
+        machines = [m for m in cls._MACHINES if f"{m}_max_queue" in config_columns]
+        if not machines:
+            return
+        conn.execute("BEGIN")
+        try:
+            for machine in machines:
+                limits = conn.execute(
+                    f"SELECT DISTINCT {machine}_max_queue FROM server_config"
+                ).fetchall()
+                for (limit,) in limits:
+                    conn.execute(
+                        f"UPDATE server_config SET {machine}_queue_multiplier = ? "
+                        f"WHERE {machine}_max_queue = ?",
+                        (nearest_queue_multiplier(machine, limit), limit),
+                    )
+                conn.execute(f"ALTER TABLE server_config DROP COLUMN {machine}_max_queue")
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")

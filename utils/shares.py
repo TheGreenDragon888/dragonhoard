@@ -1,7 +1,7 @@
 """
 utils/shares.py
 
-Server shares (1.6): a server's government sells shares of the server for
+Server shares (1.5.2): a server's government sells shares of the server for
 DragonCoin, and each share is owed SHARE_REVENUE_PERCENT of the server's
 government revenue forever. cogs/shares.py owns /shares; the Treasurer's and
 Mayor's commands are in cogs/government.py. Every rule and every currency

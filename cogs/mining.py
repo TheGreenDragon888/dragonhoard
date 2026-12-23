@@ -268,7 +268,7 @@ class MiningCog(commands.Cog):
                 await refund_order(tx, row)
                 withdrawn += 1
 
-            # The share books (1.6) too: bids hold DragonCoin. The shares
+            # The share books (1.5.2) too: bids hold DragonCoin. The shares
             # themselves stay with their holders.
             withdrawn += await withdraw_share_books(tx, guild_id)
         return withdrawn

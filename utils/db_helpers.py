@@ -20,6 +20,7 @@ from data.materials import (
     PLAYER_PRICE_SCALE,
     enhancement_speed,
     get_material_info,
+    machine_queue_base,
     effective_level,
     effective_max_queue,
     mining_slot_level,
@@ -32,13 +33,14 @@ from utils.notifications import post_server_notification, post_user_notification
 from data.notifications import GEM_UNLOCK_NOTICES, ULTRA_DENSE_MATTER_NOTICE
 
 # Every machine whose per-server settings live in <machine>_level,
-# _fees_collected, _max_queue, _fee_multiplier and _enhancement_level columns on
-# server_config, and whose queued work shares the production_jobs table. That
-# uniform naming is what lets /setup max_queue, /treasurer fee and queue_room
-# below all be one implementation instead of five - adding a sixth machine
-# means adding it here, its default fee to MACHINE_DEFAULT_FEES, and nowhere
-# else. The blast furnace, added in 1.3, is what proved that: it needed no
-# change to any function in this module beyond this tuple and its fee.
+# _fees_collected, _queue_multiplier, _fee_multiplier and _enhancement_level
+# columns on server_config, and whose queued work shares the production_jobs
+# table. That uniform naming is what lets /mayor queue, /treasurer fee and
+# queue_room below all be one implementation instead of five - adding a sixth
+# machine means adding it here, its default fee to MACHINE_DEFAULT_FEES, its
+# default queue cap to data.materials.MACHINE_DEFAULT_QUEUES, and nowhere else.
+# The blast furnace, added in 1.3, is what proved that: it needed no change to
+# any function in this module beyond this tuple and its fee.
 #
 # What a machine counts in is NOT uniform, though. Everything here is denominated
 # in whatever unit that machine charges and queues by, which is one item for four
@@ -147,7 +149,7 @@ class QueueRoom(NamedTuple):
     fits: bool
     queued: int      # items this user already has outstanding on this machine
     effective: int   # the cap actually enforced: base * level * 2^enhancement
-    base: int        # what /setup max_queue is set to
+    base: int        # the machine's default cap times the Mayor's multiplier
     level: int
     enhancement: int = 0  # Infrastructure Enhancements bought for this machine
 
@@ -173,13 +175,14 @@ async def queue_room(db: _Executor, guild_id: int, user_id: int, machine: str, a
         raise ValueError(f"unknown machine {machine!r}")
 
     cfg = await db.fetchone(
-        f"SELECT {machine}_max_queue AS base, {machine}_level AS level, "
+        f"SELECT {machine}_queue_multiplier AS multiplier, {machine}_level AS level, "
         f"{machine}_enhancement_level AS enhancement "
         f"FROM server_config WHERE guild_id = ?",
         (guild_id,),
     )
     base, level, enhancement = (
-        (cfg["base"], cfg["level"], cfg["enhancement"]) if cfg else (0, 1, 0)
+        (machine_queue_base(machine, cfg["multiplier"]), cfg["level"], cfg["enhancement"])
+        if cfg else (0, 1, 0)
     )
 
     row = await db.fetchone(
@@ -202,8 +205,8 @@ async def queue_room(db: _Executor, guild_id: int, user_id: int, machine: str, a
 
 def queue_full_message(machine: str, room: QueueRoom, unit: str = "item") -> str:
     """The rejection when a queue is full. Names the effective cap and where it
-    came from, because a player who read "5 items" in /setup and is being
-    refused at 15 needs to see the level multiplier to believe the number.
+    came from, because a player who read "5 per level" and is being refused at
+    15 needs to see the level multiplier to believe the number.
 
     `unit` is what this machine counts in, which is an item everywhere except
     the blast furnace - quoting a bulk queue in items would understate it by a
@@ -457,7 +460,7 @@ def government_held(cfg) -> float:
     return cfg["treasury"] + cfg["repayment_pool"]
 
 
-# Revenue set aside for shareholders and not yet turned into DragonCoin (1.6,
+# Revenue set aside for shareholders and not yet turned into DragonCoin (1.5.2,
 # utils/shares.py): the server's dividend pool, plus what each holder has
 # accrued. Still this server's currency, owed to somebody, so not a burn until
 # it is converted. Two halves because a reader that already has the
@@ -507,7 +510,7 @@ def circulating_currency(
     until the Mayor spends it on a project - repayments go back to players
     untouched (docs/government.md, Money flow).
 
-    So is revenue set aside for shareholders (1.6): the dividend pool and what
+    So is revenue set aside for shareholders (1.5.2): the dividend pool and what
     each holder has accrued are this server's currency until they are turned
     into DragonCoin, which is the moment they are burned (utils/shares.py).
 

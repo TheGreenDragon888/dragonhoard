@@ -1,7 +1,7 @@
 """
 cogs/shares.py
 
-Implements server shares (1.6):
+Implements server shares (1.5.2):
   - /shares status                     - this server's shares, sale, best prices
   - /shares buy <quantity>             - from players' listings and the government's sale
   - /shares sell <quantity>            - into players' bids

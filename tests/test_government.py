@@ -38,9 +38,11 @@ from utils.db_helpers import (
     machine_fee_rate,
     machine_speed_level,
     mining_slot_status,
+    queue_room,
     sqlite_timestamp,
 )
 from utils.government import (
+    BOND_DENOMINATIONS_CENTS,
     FEE_MULTIPLIERS,
     EXCHANGE_TAX,
     FEE_SHARE,
@@ -70,6 +72,7 @@ from utils.government import (
     repaid_bonds_notice,
     set_bond_rate,
     set_fee_multiplier,
+    set_queue_multiplier,
     market_tax_units,
     pay_market_seller,
     set_rate,
@@ -441,6 +444,68 @@ class TreasurerTests(_GovernmentTestCase):
         with self.assertRaises(GovernmentError):
             async with self.db.transaction() as tx:
                 await set_bond_rate(tx, GUILD, TREASURER_ID, 6, THURSDAY)
+
+
+class QueueLimitTests(_GovernmentTestCase):
+    """/mayor queue (1.5.2): the per-user queue cap, as a multiple of the
+    machine's default."""
+
+    async def set_queue(self, machine, multiplier, actor=MAYOR_ID, now=THURSDAY):
+        async with self.db.transaction() as tx:
+            await set_queue_multiplier(tx, GUILD, actor, machine, multiplier, now)
+
+    async def test_only_the_mayor_may_change_it(self):
+        for actor in (TREASURER_ID, ALICE):
+            with self.subTest(actor=actor):
+                with self.assertRaisesRegex(GovernmentError, "Only the Mayor"):
+                    await self.set_queue("furnace", 2, actor=actor)
+        self.assertEqual((await self.cfg())["furnace_queue_multiplier"], 1)
+
+    async def test_the_multiplier_must_be_one_of_the_steps(self):
+        for multiplier in (0, 3, 32):
+            with self.subTest(multiplier=multiplier):
+                with self.assertRaisesRegex(GovernmentError, "x1, x2, x4, x8, x16"):
+                    await self.set_queue("furnace", multiplier)
+
+    async def test_an_unknown_machine_is_refused_rather_than_interpolated(self):
+        with self.assertRaises(ValueError):
+            await self.set_queue("furnace_level; --", 2)
+
+    async def test_each_machine_changes_once_per_game_day(self):
+        await self.set_queue("furnace", 2)
+        await self.set_queue("factory", 8)  # a different machine is a different setting
+        with self.assertRaisesRegex(GovernmentError, "furnace queue limit has already been changed today"):
+            await self.set_queue("furnace", 4, now=THURSDAY + timedelta(hours=1))
+        await self.set_queue("furnace", 4, now=FRIDAY)
+        cfg = await self.cfg()
+        self.assertEqual((cfg["furnace_queue_multiplier"], cfg["factory_queue_multiplier"]), (4, 8))
+
+    async def test_its_day_is_separate_from_the_fees(self):
+        async with self.db.transaction() as tx:
+            await set_fee_multiplier(tx, GUILD, TREASURER_ID, "furnace", 2.0, THURSDAY)
+        await self.set_queue("furnace", 2)
+
+    async def test_players_are_held_to_it(self):
+        self.assertFalse((await queue_room(self.db, GUILD, ALICE, "furnace", 26)).fits)
+        await self.set_queue("furnace", 4)
+        self.assertTrue((await queue_room(self.db, GUILD, ALICE, "furnace", 100)).fits)
+        self.assertFalse((await queue_room(self.db, GUILD, ALICE, "furnace", 101)).fits)
+
+    async def test_lowering_it_leaves_queued_jobs_alone(self):
+        await self.set_queue("furnace", 4)
+        await self.db.execute(
+            "INSERT INTO production_jobs (guild_id, user_id, job_type, target_id, quantity) "
+            "VALUES (?, ?, 'furnace', 'iron', 90)",
+            (GUILD, ALICE),
+        )
+        await self.set_queue("furnace", 1, now=FRIDAY)
+        room = await queue_room(self.db, GUILD, ALICE, "furnace", 1)
+        self.assertEqual((room.queued, room.effective, room.fits), (90, 25, False))
+
+    async def test_it_spends_nothing(self):
+        await self.set(treasury=50.0)
+        await self.set_queue("press", 16)
+        self.assertEqual((await self.cfg())["treasury"], 50.0)
 
 
 class BondTests(_GovernmentTestCase):
@@ -1114,6 +1179,48 @@ class CogTests(_GovernmentTestCase):
         self.assertIsNone(i.refusal)
         self.assertEqual((await self.cfg())["furnace_fee_multiplier"], 2.0)
 
+    async def test_the_mayor_sets_a_queue_limit(self):
+        await self.set(furnace_level=3, furnace_enhancement_level=1)
+        i = FakeInteraction(MAYOR_ID)
+        await GovernmentCog.mayor_queue.callback(
+            self.cog, i,
+            app_commands.Choice(name="Furnace", value="furnace"),
+            app_commands.Choice(name="x4", value=4),
+        )
+        self.assertIsNone(i.refusal)
+        self.assertEqual((await self.cfg())["furnace_queue_multiplier"], 4)
+        # 25 * 4 a level, at level 3 and doubled once by its enhancement.
+        self.assertIn("**600** items", i.embed.description)
+        self.assertIn("(x4: 100 per machine level)", i.embed.description)
+        self.assertNotIn("Spent", [field.name for field in i.embed.fields])
+
+    async def test_the_blast_furnaces_queue_limit_is_quoted_in_batches(self):
+        i = FakeInteraction(MAYOR_ID)
+        await GovernmentCog.mayor_queue.callback(
+            self.cog, i,
+            app_commands.Choice(name="Blast Furnace", value="blast_furnace"),
+            app_commands.Choice(name="x2", value=2),
+        )
+        self.assertIn("**10** batches", i.embed.description)
+
+    async def test_the_treasurer_cannot_set_a_queue_limit(self):
+        i = FakeInteraction(TREASURER_ID)
+        await GovernmentCog.mayor_queue.callback(
+            self.cog, i,
+            app_commands.Choice(name="Furnace", value="furnace"),
+            app_commands.Choice(name="x2", value=2),
+        )
+        self.assertIn("Only the Mayor", i.refusal)
+        self.assertTrue(i.response.send_message.call_args.kwargs["ephemeral"])
+
+    async def test_the_status_page_shows_each_queue_multiplier(self):
+        await self.set(press_queue_multiplier=8)
+        i = FakeInteraction(ALICE)
+        await GovernmentCog.government_status_command.callback(self.cog, i)
+        machines = next(f for f in i.embed.fields if f.name.startswith("Machines")).value.splitlines()
+        self.assertIn("queue x8", next(line for line in machines if "Hydraulic Press" in line))
+        self.assertEqual(sum("queue x1 " in line for line in machines), 4)
+
     async def test_every_step_can_be_chosen_through_the_command(self):
         # The choice travels as str(multiplier) and comes back through float();
         # every step has to survive that and pass the membership check.
@@ -1262,14 +1369,16 @@ class CogTests(_GovernmentTestCase):
 
     async def test_holdings_stays_under_discords_embed_ceiling(self):
         # The longest of everything: an animated custom currency emoji, a
-        # 100-character server name, a sale open, and a hundred frozen 1,000
-        # bonds with seven-digit ids.
+        # 100-character server name, a sale open, and a hundred frozen bonds
+        # of the largest denomination with seven-digit ids.
+        largest = max(BOND_DENOMINATIONS_CENTS)
+        owed = bond_owed_cents(largest, 5)
         await self.set(
             currency_emoji="<a:" + "E" * 32 + ":1234567890123456789>",
-            bond_sale_cents=100_000, bond_rate_percent=5,
+            bond_sale_cents=largest, bond_rate_percent=5,
         )
         for n in range(100):
-            await self.insert_bond(BOB, 100_000, 105_000, 105_000, frozen=1, bond_id=9_000_000 + n)
+            await self.insert_bond(BOB, largest, owed, owed, frozen=1, bond_id=9_000_000 + n)
         embed = await self.holdings(BOB, guild_name="N" * 100)
         self.assertLessEqual(len(embed), 6_000)
         self.assertTrue(embed.fields[-3].value.endswith("and 80 more"))

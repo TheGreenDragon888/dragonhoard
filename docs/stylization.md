@@ -56,15 +56,15 @@ working towards. The title is not always that level's speed - fees part way to
 the next level speed the machine up in proportion (`data/materials.py:
 effective_level`) - so it goes through `utils/formatting.py: format_rate`: one
 decimal place below ten, whole numbers from ten, truncated so it never shows a
-speed the machine hasn't reached. Fields are left for the two settings a manager can actually change,
+speed the machine hasn't reached. Fields are left for the two settings a server can actually change,
 and for the queue — whose heading carries the counts and the total wait rather
 than spending two more fields on them.
 
 Queue Limit shows the cap that is actually enforced, with the arithmetic on a
 second line (`utils/embeds.py: queue_limit_field_value`). The multiplier is
-invisible otherwise, and a manager who set 5 and is watching someone queue 15
-would reasonably read that as a bug. The second line is omitted at level 1,
-where there is no multiplication to explain.
+invisible otherwise, and a player who knows the default is 5 and is watching
+someone queue 15 would reasonably read that as a bug. The second line is
+omitted when there is no multiplication to explain.
 
 Two constraints the layout depends on:
 

@@ -9,9 +9,10 @@ Implements the server government (1.4):
   - /treasurer fee <machine> <multiplier>          - Treasurer only
   - /treasurer rate <fee-share|market-tax|exchange-tax> <percent>
   - /treasurer bondrate <percent>
-  - /treasurer shares <count>                      - how many shares may exist (1.6)
+  - /treasurer shares <count>                      - how many shares may exist (1.5.2)
   - /mayor fund <machine> <amount>                 - Mayor only
   - /mayor enhance <machine>
+  - /mayor queue <machine> <multiplier>            - its queue limit, a multiple of the default (1.5.2)
   - /mayor slots <amount>
   - /mayor bonanza
   - /mayor bonds <amount>                          - open (or, at 0, withdraw) a bond sale
@@ -24,7 +25,8 @@ file decides who may ask, how the answer looks, and when the background work
 runs. The design, and the reasoning behind every number, is docs/government.md.
 
 ADMINS HAVE NO SAY IN ANY OF IT. That was the design: /setup fee was removed so
-the fees are the Treasurer's alone, and nothing here checks Manage Server.
+the fees are the Treasurer's alone, /setup max_queue so the queue limits are the
+Mayor's (1.5.2), and nothing here checks Manage Server.
 
 THE HOURLY LOOP does four things, each touching only the servers it has to:
 announces Thursday's vote (on Thursdays, to servers not yet told), counts a
@@ -45,6 +47,7 @@ from data.materials import (
     BLAST_FURNACE_BATCH_SIZE,
     BONANZA_HOURS,
     MINING_SLOT_ENHANCEMENT_MULTIPLIER,
+    QUEUE_MULTIPLIERS,
     enhancement_price,
     enhancement_speed,
 )
@@ -55,6 +58,7 @@ from utils.db_helpers import (
     get_currency_balance,
     machine_fee,
     mining_slot_status,
+    queue_room,
 )
 from utils.embeds import (
     GOVERNMENT_COLOR,
@@ -115,6 +119,7 @@ from utils.government import (
     prune_revenue_history,
     set_bond_rate,
     set_fee_multiplier,
+    set_queue_multiplier,
     set_rate,
     start_bonanza,
     voting_open,
@@ -139,7 +144,12 @@ MACHINE_CHOICES = [
 MULTIPLIER_CHOICES = [
     app_commands.Choice(name=f"x{multiplier:g}", value=str(multiplier)) for multiplier in FEE_MULTIPLIERS
 ]
-# Strings for the same reason, since 6.25 is one of them.
+# How many times its default the Mayor may make a machine's queue limit. Whole
+# numbers, so these go over the wire as they are.
+QUEUE_MULTIPLIER_CHOICES = [
+    app_commands.Choice(name=f"x{multiplier}", value=multiplier) for multiplier in QUEUE_MULTIPLIERS
+]
+# Strings for the same reason the fee multipliers are, since 6.25 is one of them.
 RATE_CHOICES = [
     app_commands.Choice(name=format_percent(percent), value=str(percent)) for percent in RATE_PERCENTS
 ]
@@ -166,6 +176,10 @@ BOND_LINES_SHOWN = 20
 # What one unit of each machine's fee buys, for the status page - the press
 # charges per press-day and the blast furnace per batch.
 FEE_UNITS = {"press": "press-day", "blast_furnace": f"batch of {BLAST_FURNACE_BATCH_SIZE}"}
+
+# What each machine's queue limit counts in. Not FEE_UNITS: the press charges
+# by the press-day but queues by the gem.
+QUEUE_UNITS = {"blast_furnace": "batch"}
 
 
 def _cents(cents: int, emoji: str | None) -> str:
@@ -345,19 +359,20 @@ class GovernmentCog(commands.Cog):
                 inline=True,
             )
 
-        # One line per machine: its fee and multiplier, then its enhancement
-        # and what the next one costs.
+        # One line per machine: its fee and multiplier, its queue limit's
+        # multiplier, then its enhancement and what the next one costs.
         machine_lines = []
         for m in MACHINES:
             level = status.enhancements[m]
             fee = format_exact_price(machine_fee(m, status.multipliers[m]))
             machine_lines.append(
                 f"{machine_display(m)} `{fee}`/{FEE_UNITS.get(m, 'item')} "
-                f"x{status.multipliers[m]:g} · enh. {level} (x{enhancement_speed(level):g}) · "
+                f"x{status.multipliers[m]:g} · queue x{status.queue_multipliers[m]} · "
+                f"enh. {level} (x{enhancement_speed(level):g}) · "
                 f"next `{format_price(enhancement_price(level))}`"
             )
         embed.add_field(
-            name=f"Machines · fee · enhancement · {emoji}",
+            name=f"Machines · fee · queue limit · enhancement · {emoji}",
             value="\n".join(machine_lines),
             inline=False,
         )
@@ -514,6 +529,30 @@ class GovernmentCog(commands.Cog):
                 f"**x{enhancement_speed(level):g}** the speed and queue cap its own level gives it.",
                 price,
                 [("Next enhancement", format_currency(enhancement_price(level), emoji))],
+            )
+
+        await self._mayor_action(interaction, action)
+
+    @mayor_group.command(name="queue", description="Set a machine's queue limit as a multiple of its default (once a day)")
+    @app_commands.describe(machine="Which machine", multiplier="Its queue limit as a multiple of the default")
+    @app_commands.choices(machine=MACHINE_CHOICES, multiplier=QUEUE_MULTIPLIER_CHOICES)
+    async def mayor_queue(
+        self, interaction: discord.Interaction,
+        machine: app_commands.Choice[str], multiplier: app_commands.Choice[int],
+    ):
+        async def action(tx):
+            await set_queue_multiplier(
+                tx, interaction.guild_id, interaction.user.id, machine.value, multiplier.value
+            )
+            # Read back through queue_room, so the receipt quotes the limit
+            # players will actually be held to.
+            room = await queue_room(tx, interaction.guild_id, interaction.user.id, machine.value, 0)
+            unit = QUEUE_UNITS.get(machine.value, "item")
+            return (
+                "🏛️ Queue Limit Set",
+                f"Each player can now queue **{room.effective:,}** {plural(unit, room.effective)} on the "
+                f"{machine_display(machine.value)} (x{multiplier.value}: {room.base:,} per machine level).",
+                None, [],
             )
 
         await self._mayor_action(interaction, action)

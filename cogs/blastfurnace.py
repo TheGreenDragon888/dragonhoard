@@ -71,6 +71,7 @@ from utils.db_helpers import (
 )
 
 from data.materials import (
+    MACHINE_DEFAULT_QUEUES,
     SMELTED_MATERIALS,
     BLAST_FURNACE_BATCH_SIZE,
     BLAST_FURNACE_COAL_COST_PER_BATCH,
@@ -86,12 +87,11 @@ PROCESS_TICK_MINUTES = 5
 # rest into an "and N more" line.
 JOB_DISPLAY_LIMIT = 10
 
-# The most batches one command may queue. 1,000 batches is 100,000 smelted items -
-# a thousand hours of a level 1 machine - and the per-user queue cap
-# (server_config.blast_furnace_max_queue, 5 per level by default) is what
-# normally bites first. This is the backstop on a single command, matching the
-# 1,000 ceiling /furnace smelt puts on its own quantity.
-MAX_BATCHES_PER_JOB = 1000
+# The most batches one command may queue. 1,000,000 batches is 100,000,000
+# smelted items - a million hours of a level 1 machine - and the per-user queue
+# cap (utils/db_helpers.py: queue_room) is what normally bites first. This is
+# the backstop on a single command.
+MAX_BATCHES_PER_JOB = 1_000_000
 
 
 class BlastFurnaceCog(commands.Cog):
@@ -249,13 +249,12 @@ class BlastFurnaceCog(commands.Cog):
         await ensure_server_row(self.db, interaction.guild_id)
         cfg = await self.db.fetchone(
             "SELECT blast_furnace_level, blast_furnace_fee_multiplier, blast_furnace_fees_collected, "
-            "blast_furnace_max_queue, blast_furnace_enhancement_level, currency_emoji "
+            "blast_furnace_queue_multiplier, blast_furnace_enhancement_level, currency_emoji "
             "FROM server_config WHERE guild_id = ?",
             (interaction.guild_id,),
         )
         level = cfg["blast_furnace_level"]
         fee_rate = machine_fee("blast_furnace", cfg["blast_furnace_fee_multiplier"])
-        max_queue = cfg["blast_furnace_max_queue"]
         fees_collected = cfg["blast_furnace_fees_collected"]
         currency_emoji = cfg["currency_emoji"]
 
@@ -292,7 +291,9 @@ class BlastFurnaceCog(commands.Cog):
         embed.add_field(
             name="Queue Limit",
             value=queue_limit_field_value(
-                max_queue, level, unit="batch", enhancement=cfg["blast_furnace_enhancement_level"]
+                MACHINE_DEFAULT_QUEUES["blast_furnace"], level, unit="batch",
+                enhancement=cfg["blast_furnace_enhancement_level"],
+                multiplier=cfg["blast_furnace_queue_multiplier"],
             ),
             inline=True,
         )

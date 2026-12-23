@@ -70,8 +70,8 @@ def _add(version: ChangelogVersion):
 
 
 _add(ChangelogVersion(
-    version="1.6",
-    released="2026-11-25",
+    version="1.5.2",
+    released="2026-12-21",
     emoji="📈",
     color=GOVERNMENT_COLOR,
     summary="Server shares: buy a slice of your server's revenue with DragonCoin",
@@ -89,6 +89,18 @@ _add(ChangelogVersion(
             "new ones into the treasury (`/mayor shares`) and buys listed ones back "
             "(`/mayor buyback`). Sales can't go below three months of a share's dividends, and buybacks "
             "can't pay above it.",
+        ),
+        ChangelogEntry(
+            "🏛️ The Mayor Sets Queue Limits",
+            "`/mayor queue` makes a machine's queue limit 1, 2, 4, 8 or 16 times its default, once a "
+            "day and for free. `/setup max_queue` is gone; limits admins had set moved to the "
+            "nearest of those.",
+        ),
+        ChangelogEntry(
+            "🔧 Smaller Changes",
+            "- `/blast smelt` takes up to 1,000,000 batches at once (was 1,000).\n"
+            "- `/press craft` takes up to 1,000 at once (was 50).\n"
+            "- `/bonds buy` offers bonds from 2,000 to 1,000,000 too (was up to 1,000).",
         ),
     ),
 ))

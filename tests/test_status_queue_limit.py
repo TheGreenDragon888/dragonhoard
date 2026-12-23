@@ -1,7 +1,8 @@
 """
 The "Queue Limit" field on all five machine status pages quotes the cap
 queue_room actually enforces - which, since 1.5, includes the machine's
-Infrastructure Enhancement multiplier (data/materials.py: effective_max_queue).
+Infrastructure Enhancement multiplier (data/materials.py: effective_max_queue),
+and since 1.5.2 the Mayor's multiplier on the default.
 
 A status page that read only the base and the level would tell a player they
 could queue half of what an enhanced machine accepts, so each page is rendered
@@ -18,6 +19,7 @@ from cogs.factory import FactoryCog
 from cogs.furnace import FurnaceCog
 from cogs.press import PressCog
 from cogs.scrapper import ScrapperCog
+from data.materials import MACHINE_DEFAULT_QUEUES
 from database.db import Database
 from utils.db_helpers import ensure_server_row
 
@@ -67,28 +69,31 @@ class StatusQueueLimitTests(unittest.IsolatedAsyncioTestCase):
         await getattr(cog, method)(i)
         return next(f.value for f in i.embed.fields if f.name == "Queue Limit")
 
-    async def test_every_status_page_counts_the_enhancement(self):
+    async def test_every_status_page_counts_the_mayors_multiplier_and_the_enhancement(self):
         for machine, cog_class, method in STATUS_PAGES:
             with self.subTest(machine=machine):
                 await self.db.execute(
-                    f"UPDATE server_config SET {machine}_max_queue = 3, {machine}_level = 1, "
+                    f"UPDATE server_config SET {machine}_queue_multiplier = 4, {machine}_level = 1, "
                     f"{machine}_enhancement_level = 2 WHERE guild_id = ?",
                     (GUILD,),
                 )
                 value = await self.queue_limit(cog_class, method)
-                self.assertTrue(value.startswith("**12**"), value)
+                cap = MACHINE_DEFAULT_QUEUES[machine] * 4 * 4
+                self.assertTrue(value.startswith(f"**{cap}**"), value)
+                self.assertIn("4 from the Mayor", value)
                 self.assertIn("4 enhanced", value)
 
-    async def test_an_unenhanced_page_is_unchanged(self):
+    async def test_a_machine_at_its_defaults_shows_just_the_default(self):
         for machine, cog_class, method in STATUS_PAGES:
             with self.subTest(machine=machine):
                 await self.db.execute(
-                    f"UPDATE server_config SET {machine}_max_queue = 3, {machine}_level = 1, "
+                    f"UPDATE server_config SET {machine}_queue_multiplier = 1, {machine}_level = 1, "
                     f"{machine}_enhancement_level = 0 WHERE guild_id = ?",
                     (GUILD,),
                 )
                 value = await self.queue_limit(cog_class, method)
-                self.assertTrue(value.startswith("**3**"), value)
+                self.assertTrue(value.startswith(f"**{MACHINE_DEFAULT_QUEUES[machine]}**"), value)
+                self.assertNotIn("Mayor", value)
                 self.assertNotIn("enhanced", value)
 
 

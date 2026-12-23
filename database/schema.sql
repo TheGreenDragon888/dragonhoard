@@ -39,21 +39,17 @@ CREATE TABLE IF NOT EXISTS server_config (
     factory_level       INTEGER NOT NULL DEFAULT 1,
     furnace_fees_collected REAL NOT NULL DEFAULT 0.0,
     factory_fees_collected REAL NOT NULL DEFAULT 0.0,
-    furnace_max_queue   INTEGER NOT NULL DEFAULT 25,
-    factory_max_queue   INTEGER NOT NULL DEFAULT 5,
     -- The blast furnace: an auxiliary furnace that smelts in batches of 100
     -- (data/materials.py: BLAST_FURNACE_BATCH_SIZE). Everything here is
     -- counted in BATCHES, not items - the fee is charged per batch and the
     -- queue cap is measured in them (config.py: DEFAULT_BLAST_FURNACE_FEE).
     blast_furnace_level          INTEGER NOT NULL DEFAULT 1,
     blast_furnace_fees_collected REAL NOT NULL DEFAULT 0.0,
-    blast_furnace_max_queue      INTEGER NOT NULL DEFAULT 5,
     -- The hydraulic press. Its fee is charged per ruby-equivalent of press
     -- time; a recipe pays it multiplied by its press_days, so a diamond costs
     -- nine times a ruby (config.py: DEFAULT_PRESS_FEE).
     press_level         INTEGER NOT NULL DEFAULT 1,
     press_fees_collected REAL NOT NULL DEFAULT 0.0,
-    press_max_queue     INTEGER NOT NULL DEFAULT 1,
     -- Fractional press-days carried between ticks. Unlike the furnace and
     -- factory, which keep their accumulator in memory, this one is persisted:
     -- press jobs run for days, so an in-memory total reset by every restart
@@ -63,7 +59,6 @@ CREATE TABLE IF NOT EXISTS server_config (
     -- materials they were made from.
     scrapper_level          INTEGER NOT NULL DEFAULT 1,
     scrapper_fees_collected REAL NOT NULL DEFAULT 0.0,
-    scrapper_max_queue      INTEGER NOT NULL DEFAULT 5,
     -- The one channel Dragonhoard answers in. NULL (the default) means it
     -- answers anywhere, which is what every server starts out doing. Set with
     -- /setup channel; cleared automatically if that channel is deleted. See
@@ -123,6 +118,20 @@ CREATE TABLE IF NOT EXISTS server_config (
     factory_fee_changed          TEXT,
     press_fee_changed            TEXT,
     scrapper_fee_changed         TEXT,
+    -- The Mayor's queue limits (1.5.2). A machine's per-user queue cap is its
+    -- default times its multiplier, one of data/materials.py:
+    -- QUEUE_MULTIPLIERS, stored and stamped the way the fees above are. 1.5.2
+    -- dropped <machine>_max_queue, the cap an admin used to set directly.
+    furnace_queue_multiplier       INTEGER NOT NULL DEFAULT 1,
+    blast_furnace_queue_multiplier INTEGER NOT NULL DEFAULT 1,
+    factory_queue_multiplier       INTEGER NOT NULL DEFAULT 1,
+    press_queue_multiplier         INTEGER NOT NULL DEFAULT 1,
+    scrapper_queue_multiplier      INTEGER NOT NULL DEFAULT 1,
+    furnace_queue_changed          TEXT,
+    blast_furnace_queue_changed    TEXT,
+    factory_queue_changed          TEXT,
+    press_queue_changed            TEXT,
+    scrapper_queue_changed         TEXT,
     -- Infrastructure Enhancements bought for each machine; each doubles its
     -- speed (data/materials.py: enhancement_speed).
     furnace_enhancement_level       INTEGER NOT NULL DEFAULT 0,
@@ -166,7 +175,7 @@ CREATE TABLE IF NOT EXISTS server_config (
     -- MINING_SLOT_ENHANCEMENT_MULTIPLIER times over. Added into the slot
     -- total by utils/db_helpers.py: slot_progress.
     mining_slot_credit   REAL NOT NULL DEFAULT 0.0,
-    -- Server shares (1.6, utils/shares.py, docs/shares.md). share_ceiling is
+    -- Server shares (1.5.2, utils/shares.py, docs/shares.md). share_ceiling is
     -- how many shares may exist, set by the Treasurer; the count that DOES exist
     -- is never stored but summed from share_holdings. share_sale_quantity and
     -- share_sale_price_cents are the Mayor's open sale (price in hundredths of
@@ -859,13 +868,13 @@ CREATE TABLE IF NOT EXISTS government_tax_daily (
     -- What the government kept. This is what the debt cap reads: revenue set
     -- aside for shareholders (below) is not the government's to repay with.
     amount    REAL NOT NULL DEFAULT 0.0,
-    -- The shareholders' slice of the same day's revenue (1.6). amount +
+    -- The shareholders' slice of the same day's revenue (1.5.2). amount +
     -- dividends is the day's whole revenue, which the share price floor reads.
     dividends REAL NOT NULL DEFAULT 0.0,
     PRIMARY KEY (guild_id, day)
 );
 
--- Server shares (1.6, utils/shares.py, docs/shares.md): who owns how much of
+-- Server shares (1.5.2, utils/shares.py, docs/shares.md): who owns how much of
 -- each server. Every share of a server is identical and is owed
 -- SHARE_REVENUE_PERCENT of its government revenue forever, so a holding is one
 -- row per (server, player) with a count rather than one row per share.

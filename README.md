@@ -47,13 +47,13 @@ And `/honk` plays a honk. No further questions.
 | `/bet open\|place\|status\|close\|resolve\|cancel` | Bet this server's currency on what happens next |
 | `/vote mayor\|treasurer`, `/government status` | This server's weekly election, and who holds office |
 | `/treasurer fee\|rate\|bondrate\|shares` | The Treasurer's settings |
-| `/mayor fund\|enhance\|slots\|bonanza\|bonds\|shares\|buyback` | The Mayor's projects |
+| `/mayor fund\|enhance\|queue\|slots\|bonanza\|bonds\|shares\|buyback` | The Mayor's projects and queue limits |
 | `/bonds buy\|holdings` | Lend the server currency, repaid out of its revenue |
 | `/shares status\|buy\|sell\|list\|order\|cancel\|holdings` | Own a slice of this server's revenue, bought and paid in DragonCoin |
 | `/recipe factory\|furnace\|press\|scrapper` | The recipe book |
 | `/help`, `/manual`, `/man` | The in-Discord manual |
 | `/changelog [version]` | What changed in each release |
-| `/setup currency\|channel\|max_queue\|messages` | Server-manager configuration |
+| `/setup currency\|channel\|messages` | Server-manager configuration |
 | `/honk` | Honk |
 
 Replies are private by default; a server manager can make them public with `/setup messages public`, or keep the bot to one channel with `/setup channel`.
@@ -90,7 +90,7 @@ dragonhoard/
 ├── web/                      # Dragonhoard Ops: a private read-only stats dashboard (see docs/ops-dashboard.md)
 ├── tests/                    # unittest suite
 └── cogs/                     # One file per command group ("cog" = discord.py's plugin unit)
-    ├── setup.py              # /setup currency, /setup channel, /setup max_queue, /setup messages
+    ├── setup.py              # /setup currency, /setup channel, /setup messages
     ├── economy.py            # /balance, /inventory, /market sell|buy|status|list|order|cancel, /economy status|gdp
     ├── exchange.py           # /exchange (buy and sell DragonCoin)
     ├── mining.py             # /mine place|status|remove|attach|detach, /collect

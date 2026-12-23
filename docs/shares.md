@@ -1,4 +1,4 @@
-# Server Shares (1.6)
+# Server Shares (1.5.2)
 
 A server's government sells **shares of the server for DragonCoin**, and every
 share is owed `SHARE_REVENUE_PERCENT` (1%) of the server's government revenue,
@@ -79,7 +79,7 @@ share bought at the floor therefore pays for itself in about three months at
 last week's pace, on every server whatever its size, since the floor is
 measured in time.
 
-The floor was written as 52 weeks and cut to 13 before 1.6 shipped: on
+The floor was written as 52 weeks and cut to 13 before 1.5.2 shipped: on
 2026-11-25 the owner judged that players don't play long enough to wait a year
 for a share to pay back, so even the cheapest sale a government could make
 would have been one nobody wanted. The cost of the shorter floor is a weaker

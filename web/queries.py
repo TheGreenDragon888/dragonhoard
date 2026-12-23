@@ -316,7 +316,7 @@ def build_payload(
         for r in conn.execute(BET_ESCROW_CENTS_BY_GUILD_SQL)
     }
 
-    # Dividends holders have accrued and not yet turned into DragonCoin (1.6).
+    # Dividends holders have accrued and not yet turned into DragonCoin (1.5.2).
     # Added to each server's dividend pool, off its server_config row.
     dividends_accrued_by_guild = {
         r["guild_id"]: r["accrued"]
@@ -623,7 +623,7 @@ def build_payload(
     gem_drills = sum(1 for d in all_drills if d["drill_type"] in GEM_DRILL_TYPES)
     # users.dragoncoin_cents holds hundredths (schema.sql); summed as an
     # integer and divided once, so the total is exact. Bids for server shares
-    # (1.6) hold DragonCoin in escrow, which still exists.
+    # (1.5.2) hold DragonCoin in escrow, which still exists.
     share_escrow_cents = conn.execute(
         "SELECT COALESCE(SUM(quantity * price_cents), 0) FROM share_orders"
     ).fetchone()[0]

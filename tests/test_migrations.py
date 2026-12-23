@@ -26,7 +26,7 @@ from data.materials import (
     MINING_POOL_BAG_SIZE,
     mining_slot_threshold,
 )
-from utils.db_helpers import mining_slot_status
+from utils.db_helpers import mining_slot_status, queue_room
 
 GUILD = 8484
 USER = 4242
@@ -235,13 +235,13 @@ class Pre11UpgradeTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_blast_furnace_columns_were_added_with_their_defaults(self):
         row = await self.db.fetchone(
             "SELECT blast_furnace_level, blast_furnace_fee_multiplier, blast_furnace_fees_collected, "
-            "blast_furnace_max_queue FROM server_config WHERE guild_id = ?",
+            "blast_furnace_queue_multiplier FROM server_config WHERE guild_id = ?",
             (GUILD,),
         )
         self.assertEqual(row["blast_furnace_level"], 1)
         self.assertEqual(row["blast_furnace_fee_multiplier"], 1.0)
         self.assertEqual(row["blast_furnace_fees_collected"], 0.0)
-        self.assertEqual(row["blast_furnace_max_queue"], 5)
+        self.assertEqual(row["blast_furnace_queue_multiplier"], 1)
 
     async def test_the_old_job_types_still_work(self):
         for job_type in ("furnace", "factory", "press"):
@@ -285,14 +285,14 @@ class Pre11UpgradeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_scrapper_columns_were_added_with_their_defaults(self):
         row = await self.db.fetchone(
-            "SELECT scrapper_level, scrapper_fee_multiplier, scrapper_fees_collected, scrapper_max_queue "
+            "SELECT scrapper_level, scrapper_fee_multiplier, scrapper_fees_collected, scrapper_queue_multiplier "
             "FROM server_config WHERE guild_id = ?",
             (GUILD,),
         )
         self.assertEqual(row["scrapper_level"], 1)
         self.assertEqual(row["scrapper_fee_multiplier"], 1.0)
         self.assertEqual(row["scrapper_fees_collected"], 0.0)
-        self.assertEqual(row["scrapper_max_queue"], 5)
+        self.assertEqual(row["scrapper_queue_multiplier"], 1)
 
     async def test_an_existing_server_is_not_suddenly_channel_restricted(self):
         # bot_channel_id is nullable with no default precisely so every server
@@ -850,7 +850,7 @@ class EntryExpiryMigrationTests(unittest.IsolatedAsyncioTestCase):
         rows = await self.db.fetchall(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%_expiry'"
         )
-        # A subset: the share books (1.6) have expiry indexes of their own.
+        # A subset: the share books (1.5.2) have expiry indexes of their own.
         self.assertLessEqual({"idx_listings_expiry", "idx_orders_expiry"}, {row["name"] for row in rows})
 
     async def test_opening_it_again_changes_nothing(self):
@@ -1441,7 +1441,7 @@ class UsersWithoutDragonCoinMigrationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SharesMigrationTests(unittest.IsolatedAsyncioTestCase):
-    """Server shares (1.6) added five server_config columns, a column on
+    """Server shares (1.5.2) added five server_config columns, a column on
     government_tax_daily and three tables. A 1.5.1 database has none of them;
     opening it adds them all, empty - no server has shares, a sale, a ceiling or
     anything set aside, and no day recorded dividends."""
@@ -1498,6 +1498,80 @@ class SharesMigrationTests(unittest.IsolatedAsyncioTestCase):
         await self.db.init_schema()
         row = await self.db.fetchone("SELECT share_ceiling FROM server_config WHERE guild_id = ?", (GUILD,))
         self.assertEqual(row["share_ceiling"], 0)
+
+
+class QueueMultiplierMigrationTests(unittest.IsolatedAsyncioTestCase):
+    """1.5.2 replaced <machine>_max_queue, a cap an admin set with /setup
+    max_queue, with the Mayor's multiplier on the machine's default. Opening a
+    1.5.1 database turns each cap into the nearest multiplier and drops the old
+    columns; the old shape is made the way DragonCoinMigrationTests makes its
+    own.
+    """
+
+    OLD_DEFAULTS = {"furnace": 25, "blast_furnace": 5, "factory": 5, "press": 1, "scrapper": 5}
+
+    async def asyncSetUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.path = str(Path(self._dir.name) / "old.db")
+
+        db = Database(self.path)
+        await db.init_schema()
+        db.close()
+
+        conn = sqlite3.connect(self.path)
+        for machine, default in self.OLD_DEFAULTS.items():
+            conn.execute(f"ALTER TABLE server_config DROP COLUMN {machine}_queue_multiplier")
+            conn.execute(f"ALTER TABLE server_config DROP COLUMN {machine}_queue_changed")
+            conn.execute(
+                f"ALTER TABLE server_config ADD COLUMN {machine}_max_queue INTEGER NOT NULL DEFAULT {default}"
+            )
+        # One server nobody configured, and one whose admin changed every cap:
+        # to a step, between two, halfway between two, past the top, and below
+        # the default.
+        conn.execute("INSERT INTO server_config (guild_id, furnace_level) VALUES (?, 3)", (GUILD,))
+        conn.execute(
+            "INSERT INTO server_config (guild_id, furnace_max_queue, blast_furnace_max_queue, "
+            "factory_max_queue, press_max_queue, scrapper_max_queue) VALUES (?, 50, 18, 15, 50, 2)",
+            (GUILD + 1,),
+        )
+        conn.commit()
+        conn.close()
+
+        self.db = Database(self.path)
+        await self.db.init_schema()
+
+    async def asyncTearDown(self):
+        self.db.close()
+        self._dir.cleanup()
+
+    async def multipliers(self, guild_id):
+        row = await self.db.fetchone("SELECT * FROM server_config WHERE guild_id = ?", (guild_id,))
+        return {machine: row[f"{machine}_queue_multiplier"] for machine in self.OLD_DEFAULTS}
+
+    async def test_a_server_on_the_defaults_is_at_x1(self):
+        self.assertEqual(await self.multipliers(GUILD), dict.fromkeys(self.OLD_DEFAULTS, 1))
+        room = await queue_room(self.db, GUILD, USER, "furnace", 75)
+        self.assertEqual((room.effective, room.fits), (75, True), "its cap is what it was")
+
+    async def test_a_custom_cap_goes_to_the_nearest_multiplier(self):
+        self.assertEqual(
+            await self.multipliers(GUILD + 1),
+            {"furnace": 2, "blast_furnace": 4, "factory": 4, "press": 16, "scrapper": 1},
+        )
+
+    async def test_the_old_columns_are_gone(self):
+        columns = {row[1] for row in await self.db.fetchall("PRAGMA table_info(server_config)")}
+        self.assertEqual({c for c in columns if c.endswith("_max_queue")}, set())
+
+    async def test_the_mayor_can_change_every_limit_at_once(self):
+        row = await self.db.fetchone("SELECT * FROM server_config WHERE guild_id = ?", (GUILD + 1,))
+        for machine in self.OLD_DEFAULTS:
+            self.assertIsNone(row[f"{machine}_queue_changed"])
+
+    async def test_opening_it_again_changes_nothing(self):
+        before = await self.multipliers(GUILD + 1)
+        await self.db.init_schema()
+        self.assertEqual(await self.multipliers(GUILD + 1), before)
 
 
 if __name__ == "__main__":

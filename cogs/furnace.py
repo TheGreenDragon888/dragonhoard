@@ -51,6 +51,7 @@ from utils.db_helpers import (
 )
 
 from data.materials import (
+    MACHINE_DEFAULT_QUEUES,
     SMELTED_MATERIALS,
     furnace_rate,
     upgrade_threshold,
@@ -212,13 +213,12 @@ class FurnaceCog(commands.Cog):
     async def _furnace_status_impl(self, interaction: discord.Interaction):
         await ensure_server_row(self.db, interaction.guild_id)
         cfg = await self.db.fetchone(
-            "SELECT furnace_level, furnace_fee_multiplier, furnace_fees_collected, furnace_max_queue, "
+            "SELECT furnace_level, furnace_fee_multiplier, furnace_fees_collected, furnace_queue_multiplier, "
             "furnace_enhancement_level, currency_emoji FROM server_config WHERE guild_id = ?",
             (interaction.guild_id,),
         )
         level = cfg["furnace_level"]
         fee_rate = machine_fee("furnace", cfg["furnace_fee_multiplier"])
-        max_queue = cfg["furnace_max_queue"]
         fees_collected = cfg["furnace_fees_collected"]
         currency_emoji = cfg["currency_emoji"]
 
@@ -245,7 +245,14 @@ class FurnaceCog(commands.Cog):
             currency_emoji=currency_emoji,
         )
         embed.add_field(name="Fee", value=f"{format_exact_currency(fee_rate, currency_emoji)} per item", inline=True)
-        embed.add_field(name="Queue Limit", value=queue_limit_field_value(max_queue, level, enhancement=cfg["furnace_enhancement_level"]), inline=True)
+        embed.add_field(
+            name="Queue Limit",
+            value=queue_limit_field_value(
+                MACHINE_DEFAULT_QUEUES["furnace"], level, enhancement=cfg["furnace_enhancement_level"],
+                multiplier=cfg["furnace_queue_multiplier"],
+            ),
+            inline=True,
+        )
 
         lines = []
         for job in jobs[:JOB_DISPLAY_LIMIT]:

@@ -11,14 +11,15 @@ machine-level cost wall.
 
 Code: `utils/government.py` (every rule and every currency movement) and
 `cogs/government.py` (commands, embeds, the hourly loop, member events).
-Tests: `tests/test_government.py`. Server shares (1.6), which the Treasurer and
+Tests: `tests/test_government.py`. Server shares (1.5.2), which the Treasurer and
 Mayor also control, have their own doc: docs/shares.md.
 
 ## 1. Offices and elections
 
-- **Admins have no say.** `/setup fee` was removed; nothing in the government
-  checks Manage Server. Admins can still kick an officeholder - the bot cannot
-  prevent that - and leaving the server vacates an office.
+- **Admins have no say.** `/setup fee` was removed, and `/setup max_queue` in
+  1.5.2; nothing in the government checks Manage Server. Admins can still kick
+  an officeholder - the bot cannot prevent that - and leaving the server vacates
+  an office.
 - **Voting is Thursdays only**, midnight to midnight on the job board's
   America/Phoenix clock, announced by a server notice when it opens. The count
   runs at the midnight that ends it: lazily from any government command, and
@@ -169,7 +170,7 @@ including one that had switched the press off with a fee of 999.
 ## 3. Money flow - the invariant
 
 **Currency leaves the government only as a burn or as a bond repayment** - or,
-since 1.6, as a dividend or a share buyback, both of which are burns into
+since 1.5.2, as a dividend or a share buyback, both of which are burns into
 DragonCoin (docs/shares.md section 5). Shareholders' slice of revenue is taken
 before the government sees it, so it never enters the treasury at all.
 
@@ -213,12 +214,14 @@ server.
 
 ## 4. Bonds
 
-- **Denominations:** 1, 2, 5, 10, 20, 50, 100, 200, 500 and 1,000 units of
+- **Denominations:** 1, 2, 5, 10, 20, 50, 100, 200, 500, 1,000, 2,000, 5,000,
+  10,000, 20,000, 50,000, 100,000, 200,000, 500,000 and 1,000,000 units of
   the server's currency (`BOND_DENOMINATIONS_CENTS`). The debt cap below is
-  what decides which of them a server can sell: a 1,000 bond needs at least
-  1,000 of revenue over the last week, so the large ones only open up as a
-  server grows. 1.4 shipped with 1, 5, 10 and 50, when in the 2026-08-30
-  production backup no server's players held more than 77.46 between them.
+  what decides which of them a server can sell: a 1,000,000 bond needs at
+  least 1,000,000 of revenue over the last week, so the large ones only open
+  up as a server grows. 1.4 shipped with 1, 5, 10 and 50, when in the
+  2026-08-30 production backup no server's players held more than 77.46
+  between them. 1.5.2 added 2,000 through 1,000,000.
 - **The premium** is fixed at sale; a later rate change affects only later
   bonds. A running rate could grow a debt faster than low revenue repays it.
 - **The cap:** a sale is refused if the debt still owed to active creditors
@@ -257,7 +260,8 @@ bookkeeping much harder.
 
 ## 5. The Mayor's projects
 
-All four are burns, and all four count toward mining slots.
+The four projects are all burns, and all four count toward mining slots. The
+queue limits at the end of this section are a setting, and spend nothing.
 
 ### Machine funding
 
@@ -322,6 +326,34 @@ because no server could afford to invest in one at that price.
 - *History:* the production ledger ships in the same release, and a ledger
   younger than a week under-reads the 7-day window, so a Bonanza is not offered
   until the server has `BONANZA_HISTORY_DAYS` (7) of ledger history.
+
+### Queue limits (1.5.2)
+
+`/mayor queue` sets how many times its default a machine's per-player queue cap
+is: x1, x2, x4, x8 or x16 (`QUEUE_MULTIPLIERS`). Until 1.5.2 it was
+`/setup max_queue`, any number from 1 to 50 that an admin chose; the owner moved
+it to the Mayor, as multiples of the default.
+
+| Machine | Default (x1), per machine level | x16 |
+| --- | --- | --- |
+| Furnace | 25 | 400 |
+| Blast furnace, in batches | 5 | 80 |
+| Factory | 5 | 80 |
+| Press | 1 | 16 |
+| Scrapper | 5 | 80 |
+
+What a player is held to is that times the machine's level times its
+enhancements' `2^enhancement` (`effective_max_queue`). Like a fee, only the
+multiplier is stored: the default is `MACHINE_DEFAULT_QUEUES`
+(data/materials.py), so retuning one moves every server at once.
+
+Each machine's multiplier may change **once per game day**, the rule the
+Treasurer's settings have, and it costs nothing. It outlasts the Mayor who set
+it. Lowering it touches no job already queued; it only refuses new ones.
+
+Caps admins had set were moved to the nearest step, a cap exactly between two
+going to the larger (`nearest_queue_multiplier`). There is no step below the
+default, so a cap below it went up to x1.
 
 ## 6. Ruled out
 

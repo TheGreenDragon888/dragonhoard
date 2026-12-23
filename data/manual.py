@@ -633,7 +633,11 @@ _add(ManualSection(
         ),
         ManualCommand(
             "/mayor enhance", "/mayor enhance <machine>",
-            "Double one machine's speed and queue cap with an Infrastructure Enhancement.",
+            "Double one machine's speed and queue limit.",
+        ),
+        ManualCommand(
+            "/mayor queue", "/mayor queue <machine> <multiplier>",
+            "Multiply a machine's default queue limit.",
         ),
         ManualCommand(
             "/mayor slots", "/mayor slots <amount>",
@@ -649,7 +653,7 @@ _add(ManualSection(
         ),
         ManualCommand(
             "/bonds buy", "/bonds buy <denomination>",
-            "Lend the server money by buying a bond.",
+            "Lend the server money.",
         ),
         ManualCommand(
             "/bonds holdings", "/bonds holdings",
@@ -708,8 +712,8 @@ _add(ManualSection(
     color=DEFAULT_COLOR,
     summary="Admin settings — requires Manage Server",
     body=(
-        "These need the Manage Server permission. Machine fees are set by the elected "
-        "Treasurer, not admins (`/help government`)."
+        "These need the Manage Server permission. Machine fees and queue limits are set by the "
+        "elected Treasurer and Mayor, not admins (`/help government`)."
     ),
     commands=(
         ManualCommand(
@@ -723,10 +727,6 @@ _add(ManualSection(
         ManualCommand(
             "/setup channel", "/setup channel [channel]",
             "Keep the bot to one channel and its threads. Leave it blank to allow every channel.",
-        ),
-        ManualCommand(
-            "/setup max_queue", "/setup max_queue <infrastructure> <amount>",
-            "Cap how much one player can queue on a machine. The cap grows with the machine's level.",
         ),
     ),
     tips=(

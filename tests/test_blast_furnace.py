@@ -340,9 +340,9 @@ class BlastFurnaceQueueTests(BlastFurnaceTestCase):
         self.assertIn("blast_furnace", MACHINES)
 
     async def test_the_queue_cap_counts_batches_not_items(self):
-        """server_config.blast_furnace_max_queue defaults to 5, and what that
-        has to mean is five BATCHES - the same job measured in items would be
-        500 and would never fit."""
+        """The blast furnace's default cap is 5, and what that has to mean is
+        five BATCHES - the same job measured in items would be 500 and would
+        never fit."""
         await self.queue_job(4)
         room = await queue_room(self.db, GUILD, USER, "blast_furnace", 1)
         self.assertEqual((room.queued, room.base, room.effective), (4, 5, 5))

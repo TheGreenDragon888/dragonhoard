@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 from cogs.factory import FactoryCog
+from data.materials import MACHINE_DEFAULT_QUEUES
 from database.db import Database
 from utils.db_helpers import (
     adjust_currency_balance,
@@ -183,12 +184,9 @@ class RefusalChangesNothingTests(FactoryUpgradeTestCase):
         drill_id = await self.add_drill(placed=True, container="iron_container", iron_ore=40)
         await self.can_afford()
         await self.db.execute(
-            "UPDATE server_config SET factory_max_queue = 1 WHERE guild_id = ?", (GUILD,)
-        )
-        await self.db.execute(
             "INSERT INTO production_jobs (guild_id, user_id, job_type, target_id, quantity) "
-            "VALUES (?, ?, 'factory', 'wiring', 1)",
-            (GUILD, ALICE),
+            "VALUES (?, ?, 'factory', 'wiring', ?)",
+            (GUILD, ALICE, MACHINE_DEFAULT_QUEUES["factory"]),
         )
         i = await self.upgrade(drill_id)
         self.assertIn("queue", i.sent)

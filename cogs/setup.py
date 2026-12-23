@@ -4,15 +4,14 @@ cogs/setup.py
 Implements the /setup command group, restricted to members with "Manage
 Server" permission, matching the design doc:
   /setup currency <name> <emoji>       - configure this server's currency
-  /setup max_queue <machine> <amt>     - set per-user production queue cap,
-                                         per machine level
   /setup messages <public|private>     - toggle whether bot responses are public
   /setup channel [channel]             - restrict the bot to one channel, or
                                          leave blank to allow every channel
 
 There is no /setup fee. It was removed in 1.4, when machine fees became the
 elected Treasurer's to set (cogs/government.py) - the design is that admins
-have no hand in the government (docs/government.md).
+have no hand in the government (docs/government.md). Nor, since 1.5.2, a
+/setup max_queue: queue limits are the elected Mayor's, with /mayor queue.
 
 A "cog" is discord.py's term for a self-contained module of commands/events
 that gets loaded into the bot at startup (see bot.py's load_extension calls).
@@ -23,10 +22,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.db_helpers import ensure_server_row, machine_label, MACHINES
+from utils.db_helpers import ensure_server_row
 from utils.embeds import make_embed, DEFAULT_COLOR
 from utils.notifications import post_server_notification
-from data.materials import effective_max_queue
 
 log = logging.getLogger("dragonhoard")
 
@@ -141,7 +139,7 @@ class SetupCog(commands.Cog):
         )
 
     # A "group" bundles related slash commands under one parent, so users
-    # see them in Discord as /setup currency, /setup max_queue, /setup messages.
+    # see them in Discord as /setup currency, /setup channel, /setup messages.
     setup_group = app_commands.Group(
         name="setup", description="Server configuration (requires Manage Server permission)"
     )
@@ -218,55 +216,9 @@ class SetupCog(commands.Cog):
             (channel.guild.id, channel.id),
         )
 
-    # Every machine's settings live in one column per machine, named the same
-    # way, so the command below just prefixes the choice value. Derived from
-    # MACHINES rather than written out, so a new machine appears in the
-    # command the moment it's added there. The name shown is prose and the
-    # value behind it is the column prefix, which is the only reason a machine
-    # whose id has an underscore in it reads properly here.
-    INFRASTRUCTURE_CHOICES = [
-        app_commands.Choice(name=machine_label(machine), value=machine) for machine in MACHINES
-    ]
-
-    # What a machine's queue cap counts in: an item everywhere but the blast
-    # furnace, which queues in batches of BLAST_FURNACE_BATCH_SIZE items.
-    QUEUE_UNITS = {"blast_furnace": "batch"}
-
-    @setup_group.command(name="max_queue", description="Set the maximum queued items per user, per level, for a machine")
-    @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.describe(infrastructure="Which infrastructure to set a queue limit for", amount="Maximum queued items (batches, for the blast furnace) per user, per machine level (1-50)")
-    @app_commands.choices(infrastructure=INFRASTRUCTURE_CHOICES)
-    async def setup_max_queue(self, interaction: discord.Interaction, infrastructure: app_commands.Choice[str], amount: app_commands.Range[int, 1, 50]):
-        await ensure_server_row(self.db, interaction.guild_id)
-        await self.db.execute(
-            f"UPDATE server_config SET {infrastructure.value}_max_queue = ? WHERE guild_id = ?",
-            (amount, interaction.guild_id),
-        )
-        # This sets the BASE. What's enforced is the base times the machine's
-        # level (see effective_max_queue), so the confirmation has to quote the
-        # number players will actually run into - a manager who set 5 and then
-        # watched someone queue 15 would otherwise reasonably read it as broken.
-        cfg = await self.db.fetchone(
-            f"SELECT {infrastructure.value}_level AS level, "
-            f"{infrastructure.value}_enhancement_level AS enhancement "
-            f"FROM server_config WHERE guild_id = ?",
-            (interaction.guild_id,),
-        )
-        level = cfg["level"] if cfg else 1
-        enhancement = cfg["enhancement"] if cfg else 0
-        unit = self.QUEUE_UNITS.get(infrastructure.value, "item")
-        enhanced = f" and {enhancement:,} enhancement{'s' if enhancement != 1 else ''}" if enhancement else ""
-        await interaction.response.send_message(
-            f"✅ {machine_label(infrastructure.value).title()} max queue set to **{amount}** "
-            f"{unit}s per user, per level - **{effective_max_queue(amount, level, enhancement):,}** "
-            f"at its current level {level:,}{enhanced}.",
-            ephemeral=True,
-        )
-
     @setup_messages.error
     @setup_currency.error
     @setup_channel.error
-    @setup_max_queue.error
     async def setup_error_handler(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
         # Fires when a non-admin tries to run a /setup command.
         if isinstance(error, app_commands.MissingPermissions):

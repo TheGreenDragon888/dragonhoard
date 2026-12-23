@@ -71,6 +71,7 @@ from utils.db_helpers import (
 )
 
 from data.materials import (
+    MACHINE_DEFAULT_QUEUES,
     PRESS_RECIPES,
     get_material_info,
     material_name,
@@ -132,7 +133,7 @@ class PressCog(commands.Cog):
         self,
         interaction: discord.Interaction,
         product: app_commands.Choice[str],
-        quantity: app_commands.Range[int, 1, 50] | None = None,
+        quantity: app_commands.Range[int, 1, 1000] | None = None,
     ):
         quantity = quantity or 1
         recipe = PRESS_RECIPES[product.value]
@@ -282,7 +283,7 @@ class PressCog(commands.Cog):
     async def _press_status_impl(self, interaction: discord.Interaction):
         await ensure_server_row(self.db, interaction.guild_id)
         cfg = await self.db.fetchone(
-            "SELECT press_level, press_fee_multiplier, press_fees_collected, press_max_queue, "
+            "SELECT press_level, press_fee_multiplier, press_fees_collected, press_queue_multiplier, "
             "press_enhancement_level, "
             "press_progress, currency_emoji FROM server_config WHERE guild_id = ?",
             (interaction.guild_id,),
@@ -325,7 +326,8 @@ class PressCog(commands.Cog):
         )
         embed.add_field(
             name="Queue Limit", value=queue_limit_field_value(
-                cfg["press_max_queue"], level, enhancement=cfg["press_enhancement_level"]
+                MACHINE_DEFAULT_QUEUES["press"], level, enhancement=cfg["press_enhancement_level"],
+                multiplier=cfg["press_queue_multiplier"],
             ), inline=True
         )
 

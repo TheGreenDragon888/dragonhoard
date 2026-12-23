@@ -29,7 +29,7 @@ a burn or as a bond repayment.
   burn. Money leaves the repayment pool through pay_bondholders and nothing
   else.
 
-  Server shares (1.6, utils/shares.py) take their slice of revenue BEFORE the
+  Server shares (1.5.2, utils/shares.py) take their slice of revenue BEFORE the
   government sees it (collect_revenue): SHARE_REVENUE_PERCENT per share goes
   to server_config.dividend_pool and on to shareholders, converted into
   DragonCoin - a burn of this server's currency, like /exchange. So over a whole
@@ -51,6 +51,7 @@ from data.materials import (
     BONANZA_HISTORY_DAYS,
     BONANZA_HOURS,
     MINING_SLOT_ENHANCEMENT_MULTIPLIER,
+    QUEUE_MULTIPLIERS,
     bonanza_price,
     enhancement_price,
     player_price_total,
@@ -151,11 +152,16 @@ def rate_step_at_or_below(percent: float) -> float:
 # docstring).
 MAX_BOND_RATE_PERCENT = 5
 
-# What a bond may be bought in, in cents: 1 to 1,000 units of the server's
+# What a bond may be bought in, in cents: 1 to 1,000,000 units of the server's
 # currency. The debt cap decides which of them a server can actually sell - a
-# 1,000 bond needs at least 1,000 of revenue over the last DEBT_CAP_DAYS - so
-# the large ones only open up as a server grows (docs/government.md).
-BOND_DENOMINATIONS_CENTS = (100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000)
+# 1,000,000 bond needs at least 1,000,000 of revenue over the last
+# DEBT_CAP_DAYS - so the large ones only open up as a server grows
+# (docs/government.md).
+BOND_DENOMINATIONS_CENTS = (
+    100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000,
+    200_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 20_000_000,
+    50_000_000, 100_000_000,
+)
 
 # Outstanding debt may not exceed the revenue collected over this many previous
 # game days - "a server can repay everything it owes within a week".
@@ -174,7 +180,7 @@ VOTING_WEEKDAY = 3  # Thursday
 OWED_BONDS_SQL = "remaining_cents > 0"
 
 # What each server share is owed of the server's government revenue, forever
-# (1.6, utils/shares.py). Here rather than there because collect_revenue is
+# (1.5.2, utils/shares.py). Here rather than there because collect_revenue is
 # where it is taken, and utils/shares.py already imports this module.
 SHARE_REVENUE_PERCENT = 1.0
 
@@ -256,7 +262,7 @@ async def has_active_debt(db: _Executor, guild_id: int) -> bool:
 
 
 async def outstanding_shares(db: _Executor, guild_id: int) -> int:
-    """How many of this server's shares exist (1.6). Summed on read from
+    """How many of this server's shares exist (1.5.2). Summed on read from
     share_holdings, never stored, the rule slot_progress follows: a listed share
     is still in its holder's row (schema.sql), so this is everything."""
     row = await db.fetchone(
@@ -269,7 +275,7 @@ async def outstanding_shares(db: _Executor, guild_id: int) -> int:
 async def collect_revenue(db: _Executor, guild_id: int, amount: float, now: datetime | None = None):
     """Takes `amount` of revenue - any rate's - into the government.
 
-    Shareholders are paid first (1.6): SHARE_REVENUE_PERCENT for every share
+    Shareholders are paid first (1.5.2): SHARE_REVENUE_PERCENT for every share
     outstanding goes to the dividend pool, which utils/shares.py:
     pay_dividends pays out hourly. The rest goes into the repayment pool while
     the server owes active creditors, the treasury otherwise.
@@ -446,7 +452,7 @@ async def require_office(db: _Executor, guild_id: int, user_id: int, office: str
 
 
 # ---------------------------------------------------------------------------
-# Treasurer settings
+# Settings: the Treasurer's, and the Mayor's queue limits
 # ---------------------------------------------------------------------------
 
 def _refuse_second_change(changed: str | None, what: str, now: datetime | None) -> None:
@@ -477,6 +483,35 @@ async def set_fee_multiplier(
     _refuse_second_change(row["changed"], f"{machine_label(machine)} fee", now)
     await tx.execute(
         f"UPDATE server_config SET {machine}_fee_multiplier = ?, {machine}_fee_changed = ? "
+        f"WHERE guild_id = ?",
+        (multiplier, game_date(now), guild_id),
+    )
+
+
+async def set_queue_multiplier(
+    tx: _Executor, guild_id: int, actor_id: int, machine: str, multiplier: int,
+    now: datetime | None = None,
+) -> None:
+    """Sets how many times its default a machine's per-user queue cap is
+    (1.5.2). The one setting that is the Mayor's: it spends nothing, and it was
+    an admin's until then. Jobs already queued are never touched - a lower cap
+    only refuses new ones (utils/db_helpers.py: queue_room)."""
+    if machine not in MACHINES:
+        raise ValueError(f"unknown machine {machine!r}")
+    if multiplier not in QUEUE_MULTIPLIERS:
+        raise GovernmentError(
+            "The queue limit must be one of "
+            + ", ".join(f"x{m}" for m in QUEUE_MULTIPLIERS) + " its default."
+        )
+    await ensure_server_row(tx, guild_id)
+    await require_office(tx, guild_id, actor_id, MAYOR)
+    row = await tx.fetchone(
+        f"SELECT {machine}_queue_changed AS changed FROM server_config WHERE guild_id = ?",
+        (guild_id,),
+    )
+    _refuse_second_change(row["changed"], f"{machine_label(machine)} queue limit", now)
+    await tx.execute(
+        f"UPDATE server_config SET {machine}_queue_multiplier = ?, {machine}_queue_changed = ? "
         f"WHERE guild_id = ?",
         (multiplier, game_date(now), guild_id),
     )
@@ -1268,6 +1303,7 @@ class GovernmentStatus(NamedTuple):
     bond_rate_percent: int
     multipliers: dict[str, float]
     enhancements: dict[str, int]
+    queue_multipliers: dict[str, int]
     treasury: float
     repayment_pool: float
     debt_cents: int
@@ -1291,6 +1327,7 @@ async def government_status(db: _Executor, guild_id: int, now: datetime | None =
         bond_rate_percent=cfg["bond_rate_percent"],
         multipliers={m: cfg[f"{m}_fee_multiplier"] for m in MACHINES},
         enhancements={m: cfg[f"{m}_enhancement_level"] for m in MACHINES},
+        queue_multipliers={m: cfg[f"{m}_queue_multiplier"] for m in MACHINES},
         treasury=cfg["treasury"],
         repayment_pool=cfg["repayment_pool"],
         debt_cents=await outstanding_debt_cents(db, guild_id),
