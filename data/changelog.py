@@ -100,7 +100,8 @@ _add(ChangelogVersion(
             "🔧 Smaller Changes",
             "- `/blast smelt` takes up to 1,000,000 batches at once (was 1,000).\n"
             "- `/press craft` takes up to 1,000 at once (was 50).\n"
-            "- `/bonds buy` offers bonds from 2,000 to 1,000,000 too (was up to 1,000).",
+            "- `/bonds buy` offers bonds from 2,000 to 1,000,000 too (was up to 1,000).\n"
+            "- `/government status` is now four short pages. Switch with its menu.",
         ),
     ),
 ))

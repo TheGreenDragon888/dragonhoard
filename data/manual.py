@@ -610,8 +610,8 @@ _add(ManualSection(
     ),
     commands=(
         ManualCommand(
-            "/government status", "/government status",
-            "Who holds office, fees, rates, treasury, debt and project prices.",
+            "/government status", "/government status [page]",
+            "Offices, fees, projects, bonds and shares.",
         ),
         ManualCommand("/vote mayor", "/vote mayor <member>", "Vote for a Mayor."),
         ManualCommand("/vote treasurer", "/vote treasurer <member>", "Vote for a Treasurer."),

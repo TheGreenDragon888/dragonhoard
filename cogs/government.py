@@ -3,9 +3,9 @@ cogs/government.py
 
 Implements the server government (1.4):
   - /vote mayor <member>, /vote treasurer <member>  - Thursdays only
-  - /government status                             - who holds office, the
-                                                     settings, the treasury,
-                                                     the debt and the projects
+  - /government status [page]                      - four pages: who holds office,
+                                                     fees and taxes, the Mayor's
+                                                     projects, bonds and shares
   - /treasurer fee <machine> <multiplier>          - Treasurer only
   - /treasurer rate <fee-share|market-tax|exchange-tax> <percent>
   - /treasurer bondrate <percent>
@@ -37,6 +37,7 @@ any government command, so nobody acts on last week's result in the hour
 after midnight.
 """
 import logging
+from typing import Callable, NamedTuple
 
 import discord
 from discord import app_commands
@@ -63,10 +64,12 @@ from utils.db_helpers import (
 from utils.embeds import (
     GOVERNMENT_COLOR,
     MACHINE_DISPLAY,
+    TABLE_HEADING_EMOJI,
     add_multi_field,
     footer_with,
     machine_display,
     make_embed,
+    table_lines,
 )
 from utils.formatting import (
     DEFAULT_CURRENCY_EMOJI,
@@ -93,7 +96,9 @@ from utils.government import (
     RATE_LABELS,
     RATE_PERCENTS,
     SHARE_REVENUE_PERCENT,
+    BonanzaQuote,
     GovernmentError,
+    GovernmentStatus,
     announce_voting,
     bonanza_quote,
     bonds_held,
@@ -192,6 +197,219 @@ def _units(cents: int) -> str:
     return format_price(cents / 100)
 
 
+# ---------------------------------------------------------------------------
+# /government status: four pages behind one dropdown (1.5.2)
+# ---------------------------------------------------------------------------
+#
+# It was one page until the owner called it congested. Each page answers one
+# question, and what is zero or at its default is left off (docs/stylization.md,
+# "Pages on one status").
+
+
+def _holder(user_id: int | None) -> str:
+    return f"<@{user_id}>" if user_id else "*vacant*"
+
+
+def _overview_page(embed: discord.Embed, status: GovernmentStatus, quote: BonanzaQuote, emoji: str):
+    """Who is in charge, and whether anything is going on."""
+    if voting_open():
+        closes = int(game_midnight(next_voting_day()).timestamp()) + 24 * 3600
+        election = f"🗳️ **Voting is open** until <t:{closes}:t> · `/vote mayor`, `/vote treasurer`"
+    else:
+        opens = int(game_midnight(next_voting_day()).timestamp())
+        election = f"Next vote opens <t:{opens}:R>"
+    embed.description = (
+        f"**Mayor** {_holder(status.mayor)}\n"
+        f"**Treasurer** {_holder(status.treasurer)}\n"
+        f"{election}"
+    )
+    embed.add_field(name=f"Treasury · {emoji}", value=f"**{format_price(status.treasury)}**", inline=False)
+
+    happening = []
+    if quote.running_until:
+        happening.append(
+            f"🎉 **Server Bonanza** · double speed, ends {format_relative_timestamp(hours_until(quote.running_until))}"
+        )
+    if status.sale_cents:
+        happening.append(
+            f"💵 **Bonds for sale** · {_cents(status.sale_cents, emoji)} at {status.bond_rate_percent}% · `/bonds buy`"
+        )
+    if happening:
+        embed.add_field(name="Happening now", value="\n".join(happening), inline=False)
+
+
+def _fees_page(embed: discord.Embed, status: GovernmentStatus, quote: BonanzaQuote, emoji: str):
+    """What things cost: everything the Treasurer sets but the bond rate."""
+    embed.description = f"Set by the **Treasurer**, {_holder(status.treasurer)}"
+    for kind, percent in (
+        (FEE_SHARE, status.fee_share_percent),
+        (MARKET_TAX, status.market_tax_percent),
+        (EXCHANGE_TAX, status.exchange_tax_percent),
+    ):
+        embed.add_field(name=RATE_LABELS[kind], value=f"**{format_percent(percent)}**", inline=True)
+
+    rows = table_lines([
+        (MACHINE_DISPLAY[m][0], (MACHINE_DISPLAY[m][1], format_exact_price(machine_fee(m, status.multipliers[m]))))
+        for m in MACHINES
+    ])
+    lines = []
+    for m, row in zip(MACHINES, rows):
+        line = f"{row}/{FEE_UNITS.get(m, 'item')}"
+        if status.multipliers[m] != 1:
+            line += f" · x{status.multipliers[m]:g}"
+        lines.append(line)
+    embed.add_field(name=f"Machine fees · {emoji}", value="\n".join(lines), inline=False)
+
+
+def _projects_page(embed: discord.Embed, status: GovernmentStatus, quote: BonanzaQuote, emoji: str):
+    """What the Mayor is building, and what the next step costs."""
+    embed.description = f"Run by the **Mayor**, {_holder(status.mayor)}"
+    embed.add_field(name=f"Treasury · {emoji}", value=f"**{format_price(status.treasury)}**", inline=True)
+    if quote.running_until:
+        ends = format_relative_timestamp(hours_until(quote.running_until))
+        embed.add_field(name="Bonanza", value=f"🎉 **Running** · ends {ends}", inline=True)
+    elif quote.available_from is not None:
+        embed.add_field(name="Bonanza", value="Available once this server has a week of production", inline=True)
+    else:
+        embed.add_field(
+            name=f"Bonanza · {emoji}",
+            value=f"**{format_price(quote.price)}** for {BONANZA_HOURS} hours of double speed",
+            inline=True,
+        )
+
+    # Speed is what the machine's enhancements multiply it by, and Enhance what
+    # the next one costs - always a whole number (data/materials.py:
+    # enhancement_price), so its ".00" is left off.
+    rows = [(TABLE_HEADING_EMOJI, ("Machine", "Queue", "Speed", "Enhance"))]
+    for m in MACHINES:
+        level = status.enhancements[m]
+        rows.append((MACHINE_DISPLAY[m][0], (
+            MACHINE_DISPLAY[m][1],
+            f"x{status.queue_multipliers[m]}",
+            f"x{enhancement_speed(level):g}",
+            f"{enhancement_price(level):,.0f}",
+        )))
+    embed.add_field(name=f"Machines · {emoji}", value="\n".join(table_lines(rows)), inline=False)
+
+
+def _bonds_page(embed: discord.Embed, status: GovernmentStatus, quote: BonanzaQuote, emoji: str):
+    """What the government owes, and what it is selling."""
+    embed.add_field(
+        name=f"Owed · {emoji}",
+        value=f"`{_units(status.debt_cents)}` of `{_units(status.cap_cents)}` cap",
+        inline=True,
+    )
+    embed.add_field(name="Bond rate", value=f"**{status.bond_rate_percent}%**", inline=True)
+    if status.sale_cents:
+        embed.add_field(
+            name=f"For sale · {emoji}", value=f"**{_units(status.sale_cents)}** · `/bonds buy`", inline=True,
+        )
+    if status.repayment_pool > 0:
+        embed.add_field(
+            name=f"Repaying this hour · {emoji}", value=f"`{format_price(status.repayment_pool)}`", inline=True,
+        )
+    if status.frozen_debt_cents:
+        embed.add_field(
+            name=f"Frozen · {emoji}",
+            value=f"`{_units(status.frozen_debt_cents)}` owed to members who left",
+            inline=True,
+        )
+    if status.share_ceiling or status.shares_outstanding:
+        embed.add_field(
+            name="Shares",
+            value=f"`{status.shares_outstanding:,}` of `{status.share_ceiling:,}` · "
+                  f"{SHARE_REVENUE_PERCENT:g}% of revenue each · `/shares status`",
+            inline=False,
+        )
+
+
+class StatusPage(NamedTuple):
+    label: str
+    emoji: str
+    summary: str  # one line, shown under the dropdown option (<= 100 chars)
+    build: Callable[[discord.Embed, GovernmentStatus, BonanzaQuote, str], None]
+
+
+STATUS_PAGES: dict[str, StatusPage] = {
+    "overview": StatusPage("Overview", "🏛️", "Who's in office, the next vote and the treasury", _overview_page),
+    "fees": StatusPage("Fees & Taxes", "🏷️", "What machines, trades and exchanges cost", _fees_page),
+    "projects": StatusPage("Projects", "🏗️", "Queue limits, machine enhancements and the Bonanza", _projects_page),
+    "bonds": StatusPage("Bonds & Shares", "📈", "What the government owes and sells", _bonds_page),
+}
+DEFAULT_STATUS_PAGE = "overview"
+STATUS_PAGE_CHOICES = [app_commands.Choice(name=page.label, value=key) for key, page in STATUS_PAGES.items()]
+
+# How long the page dropdown stays clickable - the same as /help's
+# (cogs/manual.py).
+VIEW_TIMEOUT_SECONDS = 180
+
+
+async def build_status_page(db, guild: discord.Guild | None, guild_id: int, key: str) -> discord.Embed:
+    """One page of /government status, from figures read now."""
+    status = await government_status(db, guild_id)
+    quote = await bonanza_quote(db, guild_id)
+    page = STATUS_PAGES[key]
+    embed = make_embed(page.label, GOVERNMENT_COLOR)
+    if guild is not None:
+        embed.set_author(name=f"🏛️ Government • {guild.name}")
+    page.build(embed, status, quote, status.currency_emoji or DEFAULT_CURRENCY_EMOJI)
+    return embed
+
+
+def _page_options(current: str) -> list[discord.SelectOption]:
+    return [
+        discord.SelectOption(
+            label=page.label, value=key, description=page.summary, emoji=page.emoji, default=key == current,
+        )
+        for key, page in STATUS_PAGES.items()
+    ]
+
+
+class GovernmentStatusView(discord.ui.View):
+    """The page dropdown, which works the way /help's does (cogs/manual.py:
+    ManualView). Turning a page reads the figures again, so a page is never
+    older than the click that opened it."""
+
+    def __init__(self, db, page_key: str, user_id: int):
+        super().__init__(timeout=VIEW_TIMEOUT_SECONDS)
+        self.db = db
+        self.user_id = user_id
+        # Set by the command once the reply exists; on_timeout needs it to
+        # reach back and strip the dropdown off the message.
+        self.origin: discord.Interaction | None = None
+
+        self.page_select = discord.ui.Select(options=_page_options(page_key))
+        self.page_select.callback = self._on_select
+        self.add_item(self.page_select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """On a server with public replies everyone can see the page, so make
+        sure only the person who opened it can turn it."""
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "That menu isn't yours - run `/government status` to open your own.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def _on_select(self, interaction: discord.Interaction):
+        key = self.page_select.values[0]
+        embed = await build_status_page(self.db, interaction.guild, interaction.guild_id, key)
+        self.page_select.options = _page_options(key)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    async def on_timeout(self):
+        if self.origin is None:
+            return
+        try:
+            await self.origin.edit_original_response(view=None)
+        except discord.HTTPException:
+            # The message was dismissed or the interaction token expired -
+            # either way there's no dropdown left to tidy up.
+            pass
+
+
 class GovernmentCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -288,104 +506,19 @@ class GovernmentCog(commands.Cog):
     # /government status
     # -----------------------------------------------------------------------
 
-    @government_group.command(name="status", description="Who holds office, the rates, the treasury and the projects")
-    async def government_status_command(self, interaction: discord.Interaction):
+    @government_group.command(name="status", description="Who holds office, fees and taxes, projects, bonds and shares")
+    @app_commands.describe(page="Go straight to one page - leave blank for the overview")
+    @app_commands.choices(page=STATUS_PAGE_CHOICES)
+    async def government_status_command(
+        self, interaction: discord.Interaction, page: app_commands.Choice[str] | None = None,
+    ):
         await ensure_server_row(self.db, interaction.guild_id)
         await self._count_if_due(interaction.guild, interaction.guild_id)
-        status = await government_status(self.db, interaction.guild_id)
-        quote = await bonanza_quote(self.db, interaction.guild_id)
-        emoji = status.currency_emoji or DEFAULT_CURRENCY_EMOJI
-
-        # Laid out the way a machine status page is (docs/stylization.md): the
-        # header says whose government, the title carries the Treasurer's
-        # headline settings, the description says who holds office, and the
-        # fields are figures. Until 1.4.1 the title repeated the header and the
-        # fees and projects were two five-line lists naming every machine twice.
-        embed = make_embed(
-            f"Fee Share {format_percent(status.fee_share_percent)} · Market Tax {format_percent(status.market_tax_percent)} · "
-            f"Exchange Tax {format_percent(status.exchange_tax_percent)} · Bond rate {status.bond_rate_percent}%",
-            GOVERNMENT_COLOR,
-        )
-        if interaction.guild is not None:
-            embed.set_author(name=f"🏛️ Government • {interaction.guild.name}")
-
-        def holder(user_id):
-            return f"<@{user_id}>" if user_id else "*vacant*"
-
-        if voting_open():
-            closes = int(game_midnight(next_voting_day()).timestamp()) + 24 * 3600
-            election = f"🗳️ **Voting is open** until <t:{closes}:t> · `/vote mayor`, `/vote treasurer`"
-        else:
-            opens = int(game_midnight(next_voting_day()).timestamp())
-            election = f"Next vote opens <t:{opens}:R>"
-        embed.description = (
-            f"**Mayor** {holder(status.mayor)} · **Treasurer** {holder(status.treasurer)}\n"
-            f"{election}"
-        )
-
-        # Money, named once per heading rather than on every figure.
-        embed.add_field(
-            name=f"Treasury · {emoji}", value=f"**{format_price(status.treasury)}**", inline=True,
-        )
-        embed.add_field(
-            name=f"Owed to bondholders · {emoji}",
-            value=f"`{_units(status.debt_cents)}` of `{_units(status.cap_cents)}` cap",
-            inline=True,
-        )
-        if status.sale_cents:
-            embed.add_field(
-                name=f"Bonds for sale · {emoji}",
-                value=f"**{_units(status.sale_cents)}** at {status.bond_rate_percent}% · `/bonds buy`",
-                inline=True,
-            )
-        if status.repayment_pool > 0:
-            embed.add_field(
-                name=f"Repaying this hour · {emoji}",
-                value=f"`{format_price(status.repayment_pool)}`",
-                inline=True,
-            )
-        if status.frozen_debt_cents:
-            embed.add_field(
-                name=f"Frozen · {emoji}",
-                value=f"`{_units(status.frozen_debt_cents)}` owed to members who left",
-                inline=True,
-            )
-
-        if status.share_ceiling or status.shares_outstanding:
-            embed.add_field(
-                name="Shares",
-                value=f"`{status.shares_outstanding:,}` of `{status.share_ceiling:,}` · "
-                      f"{SHARE_REVENUE_PERCENT:g}% of revenue each · `/shares status`",
-                inline=True,
-            )
-
-        # One line per machine: its fee and multiplier, its queue limit's
-        # multiplier, then its enhancement and what the next one costs.
-        machine_lines = []
-        for m in MACHINES:
-            level = status.enhancements[m]
-            fee = format_exact_price(machine_fee(m, status.multipliers[m]))
-            machine_lines.append(
-                f"{machine_display(m)} `{fee}`/{FEE_UNITS.get(m, 'item')} "
-                f"x{status.multipliers[m]:g} · queue x{status.queue_multipliers[m]} · "
-                f"enh. {level} (x{enhancement_speed(level):g}) · "
-                f"next `{format_price(enhancement_price(level))}`"
-            )
-        embed.add_field(
-            name=f"Machines · fee · queue limit · enhancement · {emoji}",
-            value="\n".join(machine_lines),
-            inline=False,
-        )
-
-        if quote.running_until:
-            bonanza = f"🎉 **Running** · double speed until {format_relative_timestamp(hours_until(quote.running_until))}"
-        elif quote.available_from is not None:
-            bonanza = "Available once this server has a week of production"
-        else:
-            bonanza = f"{format_currency(quote.price, emoji)} for {BONANZA_HOURS} hours of double speed"
-        embed.add_field(name="Bonanza", value=bonanza, inline=False)
-
-        await respond(interaction, self.db, embed=embed)
+        key = page.value if page else DEFAULT_STATUS_PAGE
+        view = GovernmentStatusView(self.db, key, interaction.user.id)
+        embed = await build_status_page(self.db, interaction.guild, interaction.guild_id, key)
+        await respond(interaction, self.db, embed=embed, view=view)
+        view.origin = interaction
 
     # -----------------------------------------------------------------------
     # /treasurer

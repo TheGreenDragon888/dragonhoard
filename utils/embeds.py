@@ -194,6 +194,29 @@ def add_multi_field(embed: discord.Embed, name: str, lines: list[str], inline: b
         embed.add_field(name=name if first else f"{name} (cont.)", value="\n".join(chunk_lines), inline=inline)
 
 
+# Pads a table's cells. No-break spaces, as in utils/drills.py: drill_grid_cell.
+_TABLE_PAD = "\u00a0"
+# Leads a table's heading row, where the other rows have an emoji of their own.
+TABLE_HEADING_EMOJI = "▫️"
+
+
+def table_lines(rows: list[tuple[str, tuple[str, ...]]]) -> list[str]:
+    """Rows of (emoji, cells) as lines whose columns line up: the emoji, then
+    every cell in one code span. The first cell is a name and is left-aligned;
+    the rest are figures and are right-aligned.
+
+    Aligned the way /inventory's drill grid is (docs/stylization.md): emoji
+    render at one fixed size and a code span is monospace. A heading row is an
+    ordinary row led by TABLE_HEADING_EMOJI."""
+    widths = [max(len(cell) for cell in column) for column in zip(*(cells for _, cells in rows))]
+    lines = []
+    for emoji, (name, *figures) in rows:
+        padded = [name.ljust(widths[0], _TABLE_PAD)]
+        padded += [figure.rjust(width, _TABLE_PAD) for figure, width in zip(figures, widths[1:])]
+        lines.append(f"{emoji}`{_TABLE_PAD.join(padded)}`")
+    return lines
+
+
 def word_count(text: str | None) -> int:
     """How many words a player reads in `text`. A token with no letter or digit
     in it - the ` · ` between a command and what it does, a list's leading dash

@@ -79,6 +79,42 @@ Two constraints the layout depends on:
   `format_relative_timestamp` is for descriptions and field values — which is
   where the queue receipts use it.
 
+## Pages on one status
+
+`/government status` has four pages behind a dropdown (1.5.2): Overview, Fees &
+Taxes, Projects, and Bonds & Shares. It was one page of eight fields until the
+owner called it congested. A status that outgrows one screen should be split
+the same way:
+
+- **One question per page**, and the page's title is its name in the menu. The
+  middle two are split by office: what the Treasurer set, what the Mayor is
+  building.
+- **Leave off what is zero or at its default.** Bonds for sale show only while
+  there are some, and a fee shows its multiple only when it isn't x1.
+- **A dropdown, not buttons**, as on `/help` and `/changelog`. It fills a row of
+  its own, so a notice's buttons (`utils/responses.py`) can't land among the
+  pages. Turning a page reads the figures again.
+- The command takes the page as an option too, so any page is one step away.
+
+`STATUS_PAGES` in `cogs/government.py` is the one list of them.
+
+## Aligned tables
+
+Several figures for each of several things go in a table built by
+`utils/embeds.py: table_lines()`:
+
+```
+▫️`Machine         Queue Speed Enhance`
+🔥`Furnace            x4    x4  25,000`
+♨️`Blast Furnace      x2    x2   5,000`
+```
+
+An emoji leads each row and one code span holds the rest, padded with no-break
+spaces - the rule the drill grid below is aligned by. The heading row names each
+column once, so no row repeats it. Keep a table narrow enough not to wrap on a
+phone: split the columns between two pages rather than widening one. Text after
+the code span (`/batch of 100`) is fine, because it can't move a column.
+
 ## Receipts
 
 Anything that moves goods or currency answers with a receipt, laid out the same
