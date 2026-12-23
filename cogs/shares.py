@@ -6,7 +6,7 @@ Implements server shares (1.5.2):
   - /shares buy <quantity> [max_price] - from players' listings and the government's sale
   - /shares sell <quantity> [min_price] - into players' bids
   - /shares list <quantity> <price>    - offer yours to other members
-  - /shares order <quantity> <price>   - bid for shares, DragonCoin held
+  - /shares order <quantity> <price>   - bid for shares, the currency held
   - /shares cancel <entry>             - withdraw one of your listings or orders
   - /shares holdings                   - your shares in every server
 
@@ -32,18 +32,22 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from data.materials import PLAYER_PRICE_SCALE
 from database.db import InsufficientQuantity
+from utils.betting import from_cents, to_cents
+from utils.db_helpers import get_currency_balance
 from utils.embeds import GOVERNMENT_COLOR, add_multi_field, footer_with, make_embed
-from utils.exchange import dragoncoin_cents, get_dragoncoin_cents
-from utils.formatting import format_currency, format_dragoncoin, plural
-from utils.government import SHARE_REVENUE_PERCENT, GovernmentError
+from utils.formatting import format_currency, plural
+from utils.government import SHARE_REVENUE_PERCENT, GovernmentError, format_percent, market_tax_rate
 from utils.guild_helpers import count_if_due
 from utils.notifications import post_user_notification
-from utils.receipts import build_action_receipt, dragoncoin_line
+from utils.receipts import after_tax_field, build_action_receipt, currency_line
 from utils.responses import respond
 from utils.shares import (
     GOVERNMENT,
     LISTING,
+    MAX_SHARE_PRICE,
+    MAX_SHARES,
     ORDER,
     available_shares,
     buy_shares,
@@ -74,21 +78,29 @@ RACE_MESSAGE = "Something changed while that was going through - nothing was tra
 # embed-size reason cogs/government.py: BOND_LINES_SHOWN gives.
 HOLDING_LINES_SHOWN = 20
 
+# What a player may type. No server ever has more than MAX_SHARES shares.
+Quantity = app_commands.Range[int, 1, MAX_SHARES]
+Price = app_commands.Range[float, 0.01, MAX_SHARE_PRICE]
 
-def _fill_lines(fills) -> list[str]:
+
+def _money(cents: int, emoji: str | None) -> str:
+    return format_currency(from_cents(cents), emoji)
+
+
+def _fill_lines(fills, emoji: str | None) -> list[str]:
     """Who a trade was with, one line each, for a receipt's description."""
     lines = []
     for fill in fills:
         who = "the government" if fill.source == GOVERNMENT else f"<@{fill.counterparty}>"
-        lines.append(f"· **{fill.quantity:,}** with {who} at {format_dragoncoin(fill.price_cents)} each")
+        lines.append(f"· **{fill.quantity:,}** with {who} at {_money(fill.price_cents, emoji)} each")
     return lines
 
 
-def _best_price(cents: int | None, quantity: int) -> str:
+def _best_price(cents: int | None, quantity: int, emoji: str | None) -> str:
     """The best price on one side of the book and how many shares are at it."""
     if cents is None:
         return "—"
-    return f"{format_dragoncoin(cents)} · {quantity:,} {plural('share', quantity)}"
+    return f"{_money(cents, emoji)} · {quantity:,} {plural('share', quantity)}"
 
 
 def _shares_line(quantity: int, after: int, *, gained: bool) -> str:
@@ -104,19 +116,16 @@ class SharesCog(commands.Cog):
     def cog_unload(self):
         self.shares_loop.cancel()
 
-    shares_group = app_commands.Group(name="shares", description="Own a slice of this server's revenue, bought with DragonCoin")
+    shares_group = app_commands.Group(name="shares", description="Own a slice of this server's revenue")
 
     async def _refuse(self, interaction: discord.Interaction, message: str):
         await interaction.response.send_message(message, ephemeral=True)
 
-    async def _price(self, interaction: discord.Interaction, price: float) -> int | None:
-        """A price typed in DragonCoin, in hundredths; refuses one that rounds
-        to nothing."""
-        cents = dragoncoin_cents(price)
-        if cents < 1:
-            await self._refuse(interaction, f"The lowest price is {format_dragoncoin(1)} a share.")
-            return None
-        return cents
+    async def _currency_emoji(self, guild_id: int) -> str | None:
+        row = await self.db.fetchone(
+            "SELECT currency_emoji FROM server_config WHERE guild_id = ?", (guild_id,)
+        )
+        return row["currency_emoji"] if row else None
 
     # -----------------------------------------------------------------------
     # /shares status
@@ -146,11 +155,11 @@ class SharesCog(commands.Cog):
         if status.sale_quantity:
             embed.description = (
                 f"**Government sale:** {status.sale_quantity:,} at "
-                f"{format_dragoncoin(status.sale_price_cents)} each · `/shares buy`"
+                f"{_money(status.sale_price_cents, emoji)} each · `/shares buy`"
             )
         elif status.sale_paused:
             embed.description = (
-                f"**Government sale paused:** its price, {format_dragoncoin(status.sale_price_cents)}, "
+                f"**Government sale paused:** its price, {_money(status.sale_price_cents, emoji)}, "
                 "is under the price floor."
             )
         else:
@@ -166,22 +175,22 @@ class SharesCog(commands.Cog):
         embed.add_field(
             name="Best price",
             value=(
-                f"Ask {_best_price(status.best_ask_cents, status.best_ask_quantity)}\n"
-                f"Bid {_best_price(status.best_bid_cents, status.best_bid_quantity)}"
+                f"Ask {_best_price(status.best_ask_cents, status.best_ask_quantity, emoji)}\n"
+                f"Bid {_best_price(status.best_bid_cents, status.best_bid_quantity, emoji)}"
             ),
             inline=True,
         )
-        embed.add_field(name="Price floor", value=format_dragoncoin(status.floor_cents), inline=True)
+        embed.add_field(name="Price floor", value=_money(status.floor_cents, emoji), inline=True)
         embed.add_field(
             name="You hold",
             value=f"**{held:,}** {plural('share', held)}" + (f" · {held - free:,} listed" if held != free else ""),
             inline=True,
         )
         entry_lines = [
-            f"`L{row['listing_id']}` selling **{row['quantity']:,}** at {format_dragoncoin(row['price_cents'])}"
+            f"`L{row['listing_id']}` selling **{row['quantity']:,}** at {_money(row['price_cents'], emoji)}"
             for row in listings
         ] + [
-            f"`O{row['order_id']}` buying **{row['quantity']:,}** at {format_dragoncoin(row['price_cents'])}"
+            f"`O{row['order_id']}` buying **{row['quantity']:,}** at {_money(row['price_cents'], emoji)}"
             for row in orders
         ]
         if entry_lines:
@@ -196,20 +205,15 @@ class SharesCog(commands.Cog):
     @shares_group.command(name="buy", description="Buy this server's shares, cheapest first")
     @app_commands.describe(
         quantity="How many shares",
-        max_price="The most DragonCoin to pay per share. Needed only to buy at more than one price",
+        max_price="The most to pay per share. Needed only to buy at more than one price",
     )
     async def shares_buy(
-        self, interaction: discord.Interaction,
-        quantity: app_commands.Range[int, 1], max_price: float | None = None,
+        self, interaction: discord.Interaction, quantity: Quantity, max_price: Price | None = None,
     ):
         if interaction.guild_id is None:
             await self._refuse(interaction, NOT_IN_A_SERVER)
             return
-        max_cents = None
-        if max_price is not None:
-            max_cents = await self._price(interaction, max_price)
-            if max_cents is None:
-                return
+        max_cents = to_cents(max_price) if max_price is not None else None
         await count_if_due(self.db, interaction.guild, interaction.guild_id)
         try:
             async with self.db.transaction() as tx:
@@ -220,34 +224,33 @@ class SharesCog(commands.Cog):
         except InsufficientQuantity:
             await self._refuse(interaction, RACE_MESSAGE)
             return
+        emoji = await self._currency_emoji(interaction.guild_id)
         embed = build_action_receipt(
             f"{SHARES_EMOJI} Shares Bought", GOVERNMENT_COLOR,
-            "\n".join([f"Bought **{quantity:,}** {plural('share', quantity)} of this server."] + _fill_lines(trade.fills)),
+            "\n".join(
+                [f"Bought **{quantity:,}** {plural('share', quantity)} of this server."]
+                + _fill_lines(trade.fills, emoji)
+            ),
             [
-                ("Spent", dragoncoin_line(trade.total_cents, trade.dragoncoin_after, gained=False)),
+                ("Spent", currency_line(from_cents(trade.total_cents), trade.balance_after, emoji, gained=False)),
                 ("Shares", _shares_line(quantity, trade.shares_after, gained=True)),
             ],
-            footer_note="dividends are paid hourly in DragonCoin",
+            footer_note="dividends are paid into your balance hourly",
         )
         await respond(interaction, self.db, embed=embed)
 
     @shares_group.command(name="sell", description="Sell your shares here to the highest bids")
     @app_commands.describe(
         quantity="How many shares",
-        min_price="The least DragonCoin to take per share. Needed only to sell at more than one price",
+        min_price="The least to take per share, before Market Tax. Needed only to sell at more than one price",
     )
     async def shares_sell(
-        self, interaction: discord.Interaction,
-        quantity: app_commands.Range[int, 1], min_price: float | None = None,
+        self, interaction: discord.Interaction, quantity: Quantity, min_price: Price | None = None,
     ):
         if interaction.guild_id is None:
             await self._refuse(interaction, NOT_IN_A_SERVER)
             return
-        min_cents = None
-        if min_price is not None:
-            min_cents = await self._price(interaction, min_price)
-            if min_cents is None:
-                return
+        min_cents = to_cents(min_price) if min_price is not None else None
         try:
             async with self.db.transaction() as tx:
                 trade = await sell_shares(tx, interaction.guild_id, interaction.user.id, quantity, min_cents)
@@ -257,12 +260,20 @@ class SharesCog(commands.Cog):
         except InsufficientQuantity:
             await self._refuse(interaction, RACE_MESSAGE)
             return
+        emoji = await self._currency_emoji(interaction.guild_id)
+        total = from_cents(trade.total_cents)
+        lines = [
+            f"Sold **{quantity:,}** {plural('share', quantity)} of this server for {format_currency(total, emoji)}."
+        ] + _fill_lines(trade.fills, emoji)
+        if trade.tax > 0:
+            lines.append(
+                f"· {format_currency(trade.tax, emoji)} of that was {format_percent(trade.tax_percent)} Market Tax"
+            )
         embed = build_action_receipt(
-            f"{SHARES_EMOJI} Shares Sold", GOVERNMENT_COLOR,
-            "\n".join([f"Sold **{quantity:,}** {plural('share', quantity)} of this server."] + _fill_lines(trade.fills)),
+            f"{SHARES_EMOJI} Shares Sold", GOVERNMENT_COLOR, "\n".join(lines),
             [
                 ("Sold", _shares_line(quantity, trade.shares_after, gained=False)),
-                ("Received", dragoncoin_line(trade.total_cents, trade.dragoncoin_after, gained=True)),
+                ("Received", currency_line(total - trade.tax, trade.balance_after, emoji, gained=True)),
             ],
         )
         await respond(interaction, self.db, embed=embed)
@@ -272,54 +283,49 @@ class SharesCog(commands.Cog):
     # -----------------------------------------------------------------------
 
     @shares_group.command(name="list", description="Offer your shares here at your price")
-    @app_commands.describe(quantity="How many shares", price="DragonCoin per share, to the nearest 0.01")
-    async def shares_list(
-        self, interaction: discord.Interaction, quantity: app_commands.Range[int, 1], price: float,
-    ):
+    @app_commands.describe(quantity="How many shares", price="Price per share, to the nearest 0.01")
+    async def shares_list(self, interaction: discord.Interaction, quantity: Quantity, price: Price):
         if interaction.guild_id is None:
             await self._refuse(interaction, NOT_IN_A_SERVER)
             return
-        price_cents = await self._price(interaction, price)
-        if price_cents is None:
-            return
+        price_cents = to_cents(price)
         try:
             async with self.db.transaction() as tx:
                 listing_id = await list_shares(tx, interaction.guild_id, interaction.user.id, quantity, price_cents)
+                tax_rate = await market_tax_rate(tx, interaction.guild_id)
         except GovernmentError as exc:
             await self._refuse(interaction, str(exc))
             return
+        emoji = await self._currency_emoji(interaction.guild_id)
         embed = build_action_receipt(
             f"{SHARES_EMOJI} Shares Listed", GOVERNMENT_COLOR,
-            f"Listed **{quantity:,}** {plural('share', quantity)} at {format_dragoncoin(price_cents)} each as `L{listing_id}`. "
+            f"Listed **{quantity:,}** {plural('share', quantity)} at {_money(price_cents, emoji)} each as `L{listing_id}`. "
             f"They keep earning until sold, for up to {MARKET_ENTRY_LIFETIME_DAYS} days.",
-            [],
+            after_tax_field(quantity * price_cents * PLAYER_PRICE_SCALE // 100, tax_rate, emoji),
             footer_note="/shares cancel takes it back",
         )
         await respond(interaction, self.db, embed=embed)
 
     @shares_group.command(name="order", description="Bid for this server's shares at your price")
-    @app_commands.describe(quantity="How many shares", price="DragonCoin per share, to the nearest 0.01")
-    async def shares_order(
-        self, interaction: discord.Interaction, quantity: app_commands.Range[int, 1], price: float,
-    ):
+    @app_commands.describe(quantity="How many shares", price="Price per share, to the nearest 0.01")
+    async def shares_order(self, interaction: discord.Interaction, quantity: Quantity, price: Price):
         if interaction.guild_id is None:
             await self._refuse(interaction, NOT_IN_A_SERVER)
             return
-        price_cents = await self._price(interaction, price)
-        if price_cents is None:
-            return
+        price_cents = to_cents(price)
         try:
             async with self.db.transaction() as tx:
                 order_id = await order_shares(tx, interaction.guild_id, interaction.user.id, quantity, price_cents)
-                after = await get_dragoncoin_cents(tx, interaction.user.id)
+                after = await get_currency_balance(tx, interaction.guild_id, interaction.user.id)
         except GovernmentError as exc:
             await self._refuse(interaction, str(exc))
             return
+        emoji = await self._currency_emoji(interaction.guild_id)
         embed = build_action_receipt(
             f"{SHARES_EMOJI} Order Placed", GOVERNMENT_COLOR,
-            f"Bidding for **{quantity:,}** {plural('share', quantity)} at {format_dragoncoin(price_cents)} each as `O{order_id}`, "
+            f"Bidding for **{quantity:,}** {plural('share', quantity)} at {_money(price_cents, emoji)} each as `O{order_id}`, "
             f"for up to {MARKET_ENTRY_LIFETIME_DAYS} days.",
-            [("Held", dragoncoin_line(quantity * price_cents, after, gained=False))],
+            [("Held", currency_line(from_cents(quantity * price_cents), after, emoji, gained=False))],
             footer_note="/shares cancel returns what it holds",
         )
         await respond(interaction, self.db, embed=embed)
@@ -330,13 +336,13 @@ class SharesCog(commands.Cog):
         listings, orders = await own_share_entries(self.db, interaction.guild_id, interaction.user.id)
         choices = [
             app_commands.Choice(
-                name=f"L{row['listing_id']} · selling {row['quantity']:,} at {row['price_cents'] / 100:.2f}",
+                name=f"L{row['listing_id']} · selling {row['quantity']:,} at {row['price_cents'] / 100:,.2f}",
                 value=f"{LISTING}:{row['listing_id']}",
             )
             for row in listings
         ] + [
             app_commands.Choice(
-                name=f"O{row['order_id']} · buying {row['quantity']:,} at {row['price_cents'] / 100:.2f}",
+                name=f"O{row['order_id']} · buying {row['quantity']:,} at {row['price_cents'] / 100:,.2f}",
                 value=f"{ORDER}:{row['order_id']}",
             )
             for row in orders
@@ -360,16 +366,17 @@ class SharesCog(commands.Cog):
                 row, refund = await cancel_share_entry(
                     tx, interaction.guild_id, interaction.user.id, kind, int(raw_id)
                 )
-                after = await get_dragoncoin_cents(tx, interaction.user.id)
+                after = await get_currency_balance(tx, interaction.guild_id, interaction.user.id)
         except GovernmentError as exc:
             await self._refuse(interaction, str(exc))
             return
+        emoji = await self._currency_emoji(interaction.guild_id)
         what = "listing" if kind == LISTING else "order"
-        fields = [("Returned", dragoncoin_line(refund, after, gained=True))] if refund else []
+        fields = [("Returned", currency_line(from_cents(refund), after, emoji, gained=True))] if refund else []
         embed = build_action_receipt(
             f"{SHARES_EMOJI} {what.title()} Withdrawn", GOVERNMENT_COLOR,
             f"Withdrew your {what} for **{row['quantity']:,}** {plural('share', row['quantity'])} at "
-            f"{format_dragoncoin(row['price_cents'])} each.",
+            f"{_money(row['price_cents'], emoji)} each.",
             fields,
         )
         await respond(interaction, self.db, embed=embed)
@@ -395,13 +402,12 @@ class SharesCog(commands.Cog):
                 name = guild.name if guild else (row["currency_name"] or f"Server {row['guild_id']}")
                 lines.append(
                     f"**{name}** · {row['shares']:,} {plural('share', row['shares'])} · "
-                    f"{format_currency(row['accrued'], row['currency_emoji'])} waiting · "
-                    f"{format_dragoncoin(row['dividends_paid_cents'])} paid"
+                    f"{format_currency(row['dividends_paid'], row['currency_emoji'])} in dividends"
                 )
             if len(rows) > HOLDING_LINES_SHOWN:
                 lines.append(f"and {len(rows) - HOLDING_LINES_SHOWN} more")
             add_multi_field(embed, "Holdings", lines)
-        embed.set_footer(text=footer_with("dividends turn into DragonCoin each 0.01"))
+        embed.set_footer(text=footer_with("/help shares"))
         await respond(interaction, self.db, embed=embed)
 
     # -----------------------------------------------------------------------
@@ -431,6 +437,8 @@ class SharesCog(commands.Cog):
         back."""
         async with self.db.transaction() as tx:
             listings, orders = await expire_share_entries(tx, guild_id)
+            cfg = await tx.fetchone("SELECT currency_emoji FROM server_config WHERE guild_id = ?", (guild_id,))
+            emoji = cfg["currency_emoji"] if cfg else None
             lines: dict[int, list[str]] = {}
             keys: dict[int, str] = {}
             for row in listings:
@@ -441,7 +449,7 @@ class SharesCog(commands.Cog):
             for row, refund in orders:
                 keys.setdefault(row["buyer_id"], f"share_expired:order:{row['order_id']}")
                 lines.setdefault(row["buyer_id"], []).append(
-                    f"Your bid for **{row['quantity']:,}** {plural('share', row['quantity'])} ended: {format_dragoncoin(refund)} back."
+                    f"Your bid for **{row['quantity']:,}** {plural('share', row['quantity'])} ended: {_money(refund, emoji)} back."
                 )
             for owner, ended in lines.items():
                 await post_user_notification(

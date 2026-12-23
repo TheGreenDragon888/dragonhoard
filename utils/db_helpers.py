@@ -446,33 +446,28 @@ BET_ESCROW_CENTS_BY_GUILD_SQL = (
     "FROM prediction_wagers w JOIN prediction_bets b ON b.bet_id = w.bet_id "
     "WHERE b.status IN ('open', 'closed') GROUP BY b.guild_id"
 )
-# What the server government is holding (1.4): the treasury and the bond
-# repayment pool. Both are server_config columns, so a reader that already has
-# the row (web/queries.py) takes them off it with government_held() instead.
+# And the same for bids on the server's shares (1.5.2, utils/shares.py), held on
+# share_orders in cents.
+SHARE_ESCROW_CENTS_SQL = (
+    "SELECT COALESCE(SUM(quantity * price_cents), 0) AS cents FROM share_orders WHERE guild_id = ?"
+)
+SHARE_ESCROW_CENTS_BY_GUILD_SQL = (
+    "SELECT guild_id, COALESCE(SUM(quantity * price_cents), 0) AS cents "
+    "FROM share_orders GROUP BY guild_id"
+)
+# What the server government is holding (1.4): the treasury, the bond repayment
+# pool, and the shareholders' dividend pool until it is next paid out (1.5.2).
+# All are server_config columns, so a reader that already has the row
+# (web/queries.py) takes them off it with government_held() instead.
 GOVERNMENT_HELD_SQL = (
-    "SELECT treasury + repayment_pool AS held FROM server_config WHERE guild_id = ?"
+    "SELECT treasury + repayment_pool + dividend_pool AS held FROM server_config WHERE guild_id = ?"
 )
 
 
 def government_held(cfg) -> float:
-    """The treasury and the repayment pool of an already-fetched server_config
-    row - the currency circulating_currency's `government_held` means."""
-    return cfg["treasury"] + cfg["repayment_pool"]
-
-
-# Revenue set aside for shareholders and not yet turned into DragonCoin (1.5.2,
-# utils/shares.py): the server's dividend pool, plus what each holder has
-# accrued. Still this server's currency, owed to somebody, so not a burn until
-# it is converted. Two halves because a reader that already has the
-# server_config row (web/queries.py) takes the pool off it and sums the
-# accruals with the BY_GUILD query.
-DIVIDENDS_HELD_SQL = (
-    "SELECT COALESCE((SELECT dividend_pool FROM server_config WHERE guild_id = ?), 0) "
-    "+ COALESCE((SELECT SUM(accrued) FROM share_holdings WHERE guild_id = ?), 0) AS held"
-)
-DIVIDENDS_ACCRUED_BY_GUILD_SQL = (
-    "SELECT guild_id, COALESCE(SUM(accrued), 0) AS accrued FROM share_holdings GROUP BY guild_id"
-)
+    """The treasury and both pools of an already-fetched server_config row - the
+    currency circulating_currency's `government_held` means."""
+    return cfg["treasury"] + cfg["repayment_pool"] + cfg["dividend_pool"]
 
 
 def circulating_currency(
@@ -480,11 +475,11 @@ def circulating_currency(
     escrowed_units: int,
     escrowed_bet_cents: int = 0,
     government_held: float = 0.0,
-    dividends_held: float = 0.0,
+    escrowed_share_cents: int = 0,
 ) -> float:
     """Every unit of this server's currency that still belongs to somebody:
-    what is sitting in balances, plus what open buy orders and running bets are
-    holding, plus what the server government holds.
+    what is sitting in balances, plus what open buy orders, bids for shares and
+    running bets are holding, plus what the server government holds.
 
     One function rather than the sum written out per call site, for the same
     reason slot_progress is one - /economy status and the Ops dashboard both
@@ -510,23 +505,23 @@ def circulating_currency(
     until the Mayor spends it on a project - repayments go back to players
     untouched (docs/government.md, Money flow).
 
-    So is revenue set aside for shareholders (1.5.2): the dividend pool and what
-    each holder has accrued are this server's currency until they are turned
-    into DragonCoin, which is the moment they are burned (utils/shares.py).
+    So are a bid for the server's shares and the revenue set aside for
+    shareholders (1.5.2, utils/shares.py): the first is order escrow again, the
+    second is counted with the government's money until it is paid out.
 
     escrowed_units is in PLAYER_PRICE_SCALE units, because that is how
-    market_orders stores a price; escrowed_bet_cents is in cents, because that
-    is how prediction_wagers stores a stake; balance_total is already in
-    currency. Three arguments rather than one pre-summed total precisely
-    because the scales differ - adding them up is the step that has to happen
-    in one place.
+    market_orders stores a price; escrowed_bet_cents and escrowed_share_cents
+    are in cents, because that is how prediction_wagers and share_orders store
+    theirs; balance_total is already in currency. Separate arguments rather than
+    one pre-summed total precisely because the scales differ - adding them up is
+    the step that has to happen in one place.
     """
     return (
         balance_total
         + escrowed_units / PLAYER_PRICE_SCALE
         + escrowed_bet_cents / 100
+        + escrowed_share_cents / 100
         + government_held
-        + dividends_held
     )
 
 
@@ -536,10 +531,10 @@ async def circulating_currency_for(db: _Executor, guild_id: int) -> float:
     escrow = await db.fetchone(ESCROWED_UNITS_SQL, (guild_id,))
     bets = await db.fetchone(BET_ESCROW_CENTS_SQL, (guild_id,))
     held = await db.fetchone(GOVERNMENT_HELD_SQL, (guild_id,))
-    dividends = await db.fetchone(DIVIDENDS_HELD_SQL, (guild_id, guild_id))
+    share_bids = await db.fetchone(SHARE_ESCROW_CENTS_SQL, (guild_id,))
     return circulating_currency(
         balances["total"], escrow["units"], bets["cents"], held["held"] if held else 0.0,
-        dividends["held"],
+        share_bids["cents"],
     )
 
 

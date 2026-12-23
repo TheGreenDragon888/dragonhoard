@@ -676,17 +676,18 @@ _add(ManualSection(
     label="Server Shares",
     emoji="📈",
     color=GOVERNMENT_COLOR,
-    summary="Buy a slice of this server's revenue with DragonCoin",
+    summary="Buy a slice of this server's revenue",
     body=(
         f"Each share earns {SHARE_REVENUE_PERCENT:g}% of the government's revenue, forever, paid "
-        "hourly in DragonCoin. You can only trade a server's shares in that server."
+        "into your balance hourly. Shares cost this server's currency, and you can only trade "
+        "them here."
     ),
     commands=(
         ManualCommand("/shares status", "/shares status", "Shares, sale, prices and yours."),
         ManualCommand("/shares buy", "/shares buy <quantity> [max_price]", "Buy, cheapest first, from players or the government."),
         ManualCommand("/shares sell", "/shares sell <quantity> [min_price]", "Sell to the highest bids."),
         ManualCommand("/shares list", "/shares list <quantity> <price>", "Offer shares at your price."),
-        ManualCommand("/shares order", "/shares order <quantity> <price>", "Bid at your price. The DragonCoin is held."),
+        ManualCommand("/shares order", "/shares order <quantity> <price>", "Bid at your price. The cost is held."),
         ManualCommand("/shares cancel", "/shares cancel <entry>", "Withdraw a listing or order."),
         ManualCommand("/shares holdings", "/shares holdings", "Your shares everywhere, and what they've paid."),
         ManualCommand(
@@ -697,10 +698,11 @@ _add(ManualSection(
         ManualCommand("/mayor buyback", "/mayor buyback <quantity> <max_price>", "Mayor: buy listed shares back with the treasury."),
     ),
     tips=(
-        "Dividends turn into DragonCoin every 0.01. Listed shares keep earning until sold.",
+        "Coming from another server? Sell DragonCoin here with `/exchange` to get this server's currency.",
+        "Listed shares keep earning until sold. Selling to a player pays the Market Tax.",
         "The **price floor** is three months of a share's dividends at last week's revenue. New shares "
         "can't sell below it. Buybacks can't pay above it, or above what a share earned in the last three months.",
-        "Leaving keeps your shares and dividends, but you can't trade them until you return.",
+        "If you leave, your shares keep earning, but you can't trade them or spend it until you return.",
     ),
 ))
 

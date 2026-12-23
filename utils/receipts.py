@@ -14,17 +14,19 @@ costs no extra queries.
 """
 import discord
 
-from data.materials import get_material_info, material_name
+from data.materials import get_material_info, material_name, player_price_total
 from utils.embeds import make_embed, add_multi_field, footer_with
 from utils.formatting import (
     DRAGONCOIN_EMOJI,
     format_dragoncoin_amount,
     format_currency,
+    format_exact_currency,
     format_relative_timestamp,
     format_price,
     format_receipt_price,
     DEFAULT_CURRENCY_EMOJI,
 )
+from utils.government import format_percent, market_tax_units
 
 
 # The word after the figure in a receipt line's parentheses: what the player
@@ -250,6 +252,20 @@ def build_market_receipt_embed(
     )
 
     return embed
+
+
+def after_tax_field(gross_units: int, tax_rate: float, currency_emoji: str | None):
+    """A listing receipt's field for what the seller would receive if the
+    whole listing sold at today's Market Tax - none while there is no tax.
+    Only today's: the tax is charged at the rate in force when it sells.
+    `gross_units` is in PLAYER_PRICE_SCALE units."""
+    if tax_rate <= 0:
+        return []
+    net_units = gross_units - market_tax_units(gross_units, tax_rate)
+    return [(
+        f"You receive · {format_percent(tax_rate)} Market Tax today",
+        format_exact_currency(player_price_total(net_units, 1), currency_emoji),
+    )]
 
 
 def fill_lines(fills, currency_emoji: str | None, preposition: str) -> list[str]:

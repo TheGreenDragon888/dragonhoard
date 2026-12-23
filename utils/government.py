@@ -11,7 +11,8 @@ can be tested against a temporary SQLite database without a gateway
 connection.
 
 THE ONE RULE THIS MODULE EXISTS TO KEEP: currency leaves the government only as
-a burn or as a bond repayment.
+a burn or to somebody who paid for a claim on it - a bond repaid, or since 1.5.2
+a share's dividend or buyback.
 
   A fee used to be burned outright. Now the Treasurer's Fee Share diverts part
   of it, and that part is HELD - in the treasury, or in the repayment pool while
@@ -24,19 +25,20 @@ a burn or as a bond repayment.
   server (utils/exchange.py), which is added to the price or taken from the
   proceeds and held the same way.
 
-  Money leaves the treasury through spend_treasury and nothing else, and every
-  caller of that is a project or a share buyback, so every such payment is a
-  burn. Money leaves the repayment pool through pay_bondholders and nothing
-  else.
+  Money leaves the treasury through take_from_treasury and nothing else. It has
+  two callers: spend_treasury, which every project uses and which burns what it
+  takes, and a share buyback, which pays the seller. Money leaves the repayment
+  pool through pay_bondholders and nothing else.
 
   Server shares (1.5.2, utils/shares.py) take their slice of revenue BEFORE the
   government sees it (collect_revenue): SHARE_REVENUE_PERCENT per share goes
-  to server_config.dividend_pool and on to shareholders, converted into
-  DragonCoin - a burn of this server's currency, like /exchange. So over a whole
-  bond cycle the server burns exactly what its fees would have burned without a
-  government; it only burns it sooner. The one leak is the bond premium, which
-  is currency that would have been burned and is paid to a player instead -
-  capped by MAX_BOND_RATE_PERCENT at 5/105 of every repayment.
+  to server_config.dividend_pool and on to shareholders' balances.
+
+  So over a whole bond cycle the server burns exactly what its fees would have
+  burned without a government; it only burns it sooner. The bond premium is a
+  leak: currency that would have been burned and is paid to a player instead,
+  capped by MAX_BOND_RATE_PERCENT at 5/105 of every repayment. What shares pay
+  out is a larger one, capped by MAX_SHARES (docs/government.md section 3).
 
 Game dates are the job board's America/Phoenix day (utils/job_board.py:
 JOB_BOARD_TIMEZONE), so "once per day" and "Thursday" mean the same thing here
@@ -1154,18 +1156,16 @@ async def announce_voting(tx: _Executor, guild_id: int, now: datetime | None = N
 # Mayoral projects
 # ---------------------------------------------------------------------------
 
-async def spend_treasury(tx: _Executor, guild_id: int, amount: float, slot_credit: float) -> None:
-    """THE way currency leaves the treasury: burned, with `slot_credit` added to
-    the server's mining slot progress. Every project calls this, and so does a
-    share buyback (utils/shares.py, with no slot credit: it buys the server
-    nothing it keeps), and nothing else takes money out of the treasury, which
-    is what makes every treasury payment a burn (see the module docstring)."""
+async def take_from_treasury(tx: _Executor, guild_id: int, amount: float) -> None:
+    """THE way currency leaves the treasury, refusing more than it holds. Where
+    it goes is the caller's to do in the same transaction, and there are two:
+    spend_treasury burns it, and utils/shares.py: buy_back_shares pays it to the
+    players whose shares it retires."""
     if amount <= 0:
-        raise ValueError("a project must cost something")
+        raise ValueError("a treasury payment must be for something")
     changed = await tx.execute_changes(
-        "UPDATE server_config SET treasury = MAX(0, treasury - ?), "
-        "mining_slot_credit = mining_slot_credit + ? WHERE guild_id = ? AND treasury >= ?",
-        (amount, slot_credit, guild_id, amount - _EPSILON),
+        "UPDATE server_config SET treasury = MAX(0, treasury - ?) WHERE guild_id = ? AND treasury >= ?",
+        (amount, guild_id, amount - _EPSILON),
     )
     if not changed:
         row = await tx.fetchone("SELECT treasury FROM server_config WHERE guild_id = ?", (guild_id,))
@@ -1173,8 +1173,19 @@ async def spend_treasury(tx: _Executor, guild_id: int, amount: float, slot_credi
             f"That costs {await _money(tx, guild_id, amount)}, and the treasury holds "
             f"{await _money(tx, guild_id, row['treasury'] if row else 0.0)}."
         )
+
+
+async def spend_treasury(tx: _Executor, guild_id: int, amount: float, slot_credit: float) -> None:
+    """Pays for a project out of the treasury: burned, with `slot_credit` added
+    to the server's mining slot progress. Every project calls this, which is
+    what makes every project a burn (see the module docstring)."""
+    await take_from_treasury(tx, guild_id, amount)
     await record_burned(tx, guild_id, amount)
     if slot_credit:
+        await tx.execute(
+            "UPDATE server_config SET mining_slot_credit = mining_slot_credit + ? WHERE guild_id = ?",
+            (slot_credit, guild_id),
+        )
         await announce_mining_slot_unlocks(tx, guild_id)
 
 

@@ -72,6 +72,7 @@ from utils.formatting import (
     DEFAULT_CURRENCY_EMOJI,
 )
 from utils.receipts import (
+    after_tax_field,
     build_action_receipt,
     build_market_receipt_embed,
     currency_line,
@@ -80,7 +81,7 @@ from utils.receipts import (
 )
 from utils.guild_helpers import human_member_count
 from utils.exchange import get_dragoncoin_cents
-from utils.government import format_percent, market_tax_rate, market_tax_units, pay_market_seller
+from utils.government import format_percent, market_tax_rate, pay_market_seller
 from utils.market_book import (
     SERVER,
     listed_drills,
@@ -1315,23 +1316,10 @@ class EconomyCog(commands.Cog):
             f"Listed {drill_emoji(row)} **{drill_label(row)}**. It comes off the market "
             f"{entry_expiry_text()} if it hasn't sold.",
             [("Asking", f"{format_exact_currency(player_price_total(price_units, 1), currency_emoji)}")]
-            + self._after_tax_field(price_units, tax_rate, currency_emoji),
+            + after_tax_field(price_units, tax_rate, currency_emoji),
             footer_note="/market cancel takes it back",
         )
         await respond(interaction, self.db, embed=embed)
-
-    @staticmethod
-    def _after_tax_field(gross_units: int, tax_rate: float, currency_emoji: str | None):
-        """A listing receipt's field for what the seller would receive if the
-        whole listing sold at today's Market Tax - none while there is no tax.
-        Only today's: the tax is charged at the rate in force when it sells."""
-        if tax_rate <= 0:
-            return []
-        net_units = gross_units - market_tax_units(gross_units, tax_rate)
-        return [(
-            f"You receive · {format_percent(tax_rate)} Market Tax today",
-            format_exact_currency(player_price_total(net_units, 1), currency_emoji),
-        )]
 
     async def _list_material(
         self, interaction: discord.Interaction, item: str, quantity: int, price_units: int
@@ -1397,7 +1385,7 @@ class EconomyCog(commands.Cog):
                     + (f" ({format_price(player_price_total(price_units, quantity))} for all)"
                        if quantity > 1 else "")
                 )),
-            ] + self._after_tax_field(price_units * quantity, tax_rate, currency_emoji),
+            ] + after_tax_field(price_units * quantity, tax_rate, currency_emoji),
             footer_note="/market cancel takes it back",
         )
         await respond(interaction, self.db, embed=embed)

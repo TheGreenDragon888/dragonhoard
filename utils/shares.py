@@ -2,49 +2,56 @@
 utils/shares.py
 
 Server shares (1.5.2): a server's government sells shares of the server for
-DragonCoin, and each share is owed SHARE_REVENUE_PERCENT of the server's
-government revenue forever. cogs/shares.py owns /shares; the Treasurer's and
-Mayor's commands are in cogs/government.py. Every rule and every currency
-movement is here, so it can be tested against a temporary database without a
-gateway connection. The design, and the reasoning behind every number, is
-docs/shares.md.
+the server's own currency, and each share is owed SHARE_REVENUE_PERCENT of the
+server's government revenue forever. cogs/shares.py owns /shares; the
+Treasurer's and Mayor's commands are in cogs/government.py. Every rule and every
+currency movement is here, so it can be tested against a temporary database
+without a gateway connection. The design, and the reasoning behind every number,
+is docs/shares.md.
 
 WHERE THE RETURN COMES FROM is the question the design turns on. Not GDP:
 GDP is a measurement of what was produced, nobody holds it, and paying a share
-"x% of GDP" would print DragonCoin out of nothing - which, since DragonCoin
-converts into every server's currency at DRAGONCOIN_RATE, would inflate every
-server at once. The return is government REVENUE (the Fee Share, Market Tax
-and Exchange Tax): real currency that rises when the server is busier.
+"x% of GDP" would print currency out of nothing - which, since /exchange turns
+any server's currency into DragonCoin and back at par, would inflate every
+server and not just that one. The return is government REVENUE (the Fee Share,
+Market Tax and Exchange Tax): real currency that rises when the server is
+busier.
 
-THE MONEY RULES:
+WHY THE SERVER'S CURRENCY: shares were built priced and paid in DragonCoin, and
+changed before 1.5.2 shipped, at the owner's decision (2026-12-23). A member had
+to buy DragonCoin, Exchange Tax included, to invest in the server they already
+play in. Now they pay with what they earn there, and it is an investor from
+another server who sells DragonCoin first and pays that tax (docs/shares.md
+section 5).
 
-  A GOVERNMENT SALE: the buyer's DragonCoin is destroyed and DRAGONCOIN_RATE of
-  this server's currency per DragonCoin is minted into the treasury - the
-  server's capital. Not revenue: no slice of it goes to shareholders and it
-  does not count toward the debt cap. No Exchange Tax, which would only be paid
-  to the same government.
+THE MONEY RULES. Shares only ever move currency from one holder to another:
+nothing here mints or burns (tests/test_shares.py: SupplyTests).
+
+  A GOVERNMENT SALE: the buyer's currency goes to the treasury, as a bond's
+  does - the server's capital. Not revenue: no slice of it goes to shareholders
+  and it does not count toward the debt cap.
 
   DIVIDENDS: utils/government.py: collect_revenue sets the shareholders' slice
   aside in server_config.dividend_pool before the government sees the rest.
   pay_dividends shares the pool out hourly in proportion to shares held, into
-  each holder's `accrued`, and converts every whole hundredth of a DragonCoin
-  accrued into DragonCoin: the currency is burned, the DragonCoin minted, as
-  /exchange does. Every trade and buyback pays the pool out before a share
-  moves, so it goes to whoever held the shares when it came in, not to whoever
-  holds them on the hour. Accrued exactly, as a REAL, rather than split in whole cents
-  by apportion(): a pool of a cent or two an hour split by largest remainder
-  would give the odd cent to the biggest holder every time and a small
-  holder nothing, ever. The pool and every holder's accrual are this server's
-  currency still owed to somebody, so circulating_currency counts them.
+  each holder's balance here. Every trade and buyback pays the pool out before
+  a share moves, so it goes to whoever held the shares when it came in, not to
+  whoever holds them on the hour. Split exactly, as REALs, rather than in whole
+  cents by apportion(): a pool of a cent or two an hour split by largest
+  remainder would give the odd cent to the biggest holder every time and a
+  small holder nothing, ever. The pool is currency still owed to somebody, so
+  circulating_currency counts it.
 
-  A BUYBACK: the Mayor pays a listing's price out of the treasury
-  (spend_treasury - a burn) and the seller receives that much DragonCoin. The
-  shares are retired, freeing room under the ceiling. Shares pay forever, so
-  this is the only way a server ever gets its revenue back.
+  A BUYBACK: the Mayor pays a listing's price out of the treasury to the
+  seller (take_from_treasury) - the one treasury payment that reaches a player
+  rather than being burned. The shares are retired, freeing room under the
+  ceiling. Shares pay forever, so this is the only way a server ever gets its
+  revenue back. No Market Tax, which would only go back to the same government.
 
-  A TRADE BETWEEN PLAYERS moves shares one way and DragonCoin the other, and
-  mints and burns nothing. No tax: DragonCoin belongs to no server, so there is
-  no obvious government to collect one.
+  A TRADE BETWEEN PLAYERS moves shares one way and currency the other, less the
+  Market Tax, through utils/government.py: pay_market_seller like every other
+  player-to-player payment. That tax is revenue, so shareholders get their
+  slice of it.
 
 THE GUARD: a Mayor could sell the server's revenue to their own alt for next to
 nothing. So a sale may not ask less than price_floor_cents - three months of
@@ -60,28 +67,35 @@ trades - there is no server parameter - and Discord lets only members run
 commands in a server, so that is the membership check. A holder who leaves
 keeps their shares and keeps earning; they cannot trade until they are back.
 
-Prices and DragonCoin amounts are whole hundredths of a DragonCoin
-(users.dragoncoin_cents' unit), called "cents" below.
+Prices are whole cents of the server's currency, as bonds and bets are.
 """
 from datetime import datetime, timedelta
 from typing import NamedTuple
 
+from data.materials import PLAYER_PRICE_SCALE
 from database.db import InsufficientQuantity, _Executor
-from utils.db_helpers import ensure_server_row, ensure_user_row, record_burned, record_minted
-from utils.exchange import DRAGONCOIN_RATE, get_dragoncoin_cents
-from utils.formatting import format_dragoncoin
+from utils.betting import from_cents
+from utils.db_helpers import (
+    adjust_currency_balance,
+    deduct_currency_balance,
+    ensure_server_row,
+    get_currency_balance,
+)
 from utils.government import (
     MAYOR,
     SHARE_REVENUE_PERCENT,
     TREASURER,
     GovernmentError,
+    _money,
     _refuse_second_change,
     game_date,
     game_now,
     has_active_debt,
+    market_tax_rate,
     outstanding_shares,
+    pay_market_seller,
     require_office,
-    spend_treasury,
+    take_from_treasury,
 )
 from utils.market_book import ENTRY_LIFETIME_MODIFIER, LIVE_ENTRY_SQL
 
@@ -99,15 +113,22 @@ MAX_SHARES = 40
 SHARE_FLOOR_WEEKS = 13
 SHARE_FLOOR_WINDOW_DAYS = 7
 
+# The floor on a server with little or no revenue to measure: 10.00 a share, in
+# cents. It is what the smallest DragonCoin price, 0.01, was worth when shares
+# were priced in it, kept so that a new server can't sell every share it will
+# ever have for next to nothing.
+MIN_PRICE_FLOOR_CENTS = 1_000
+
+# The dearest a share may be listed, bid for or sold at, in currency: what
+# cogs/economy.py: MAX_MARKET_PRICE allows on the player market. MAX_SHARES of
+# them at that price is 4e15 cents, inside the 2**53 (about 9e15) where a total
+# stays exact as a float.
+MAX_SHARE_PRICE = 1_000_000_000_000.0
+
 # How many open listings and orders one player may have on one server's share
 # books at once - the player market's limits (utils/market_book.py).
 MAX_OPEN_SHARE_LISTINGS = 5
 MAX_OPEN_SHARE_ORDERS = 5
-
-# A hundredth of a DragonCoin in this server's currency. The two hundredths
-# cancel (utils/exchange.py: quote): 0.01 DragonCoin is DRAGONCOIN_RATE / 100
-# currency, which is DRAGONCOIN_RATE cents.
-CURRENCY_PER_CENT = DRAGONCOIN_RATE / 100
 
 GOVERNMENT = "government"
 PLAYER = "player"
@@ -123,11 +144,6 @@ class ShareError(GovernmentError):
     player. A GovernmentError, so the Mayor's and Treasurer's handlers in
     cogs/government.py catch it too. Raised inside the caller's transaction,
     which aborts it."""
-
-
-def currency_for(cents: int) -> float:
-    """`cents` hundredths of a DragonCoin in this server's currency."""
-    return cents * CURRENCY_PER_CENT
 
 
 # ---------------------------------------------------------------------------
@@ -153,13 +169,13 @@ async def trailing_revenue(
 
 def price_floor_cents(week_revenue: float) -> int:
     """The least the government may sell a share for: what one share would earn
-    in SHARE_FLOOR_WEEKS at `week_revenue` a week, rounded up to the next
-    hundredth of a DragonCoin, and never under one. Integer throughout: revenue in cents times the weeks times the share's basis
-    points, over basis points times the cents in a hundredth of a DragonCoin."""
+    in SHARE_FLOOR_WEEKS at `week_revenue` a week, rounded up to the next cent
+    and never under MIN_PRICE_FLOOR_CENTS. Integer throughout: revenue in cents
+    times the weeks times the share's basis points, over the basis points in a
+    whole."""
     revenue_cents = int(week_revenue * 100 + _EPSILON)
     numerator = revenue_cents * SHARE_FLOOR_WEEKS * round(SHARE_REVENUE_PERCENT * 100)
-    denominator = 10_000 * DRAGONCOIN_RATE
-    return max(1, -(-numerator // denominator))
+    return max(MIN_PRICE_FLOOR_CENTS, -(-numerator // 10_000))
 
 
 async def share_price_floor(db: _Executor, guild_id: int, now: datetime | None = None) -> int:
@@ -289,13 +305,12 @@ async def share_status(db: _Executor, guild_id: int, now: datetime | None = None
 
 
 async def holdings_of(db: _Executor, holder_id: int):
-    """Every server a player holds shares in, or has dividends waiting in, with
-    what /shares holdings shows for each - largest holding first."""
+    """Every server a player holds shares in, with what /shares holdings shows
+    for each - largest holding first."""
     return await db.fetchall(
-        "SELECT h.guild_id, h.shares, h.accrued, h.dividends_paid_cents, "
-        "sc.currency_name, sc.currency_emoji "
+        "SELECT h.guild_id, h.shares, h.dividends_paid, sc.currency_name, sc.currency_emoji "
         "FROM share_holdings h LEFT JOIN server_config sc ON sc.guild_id = h.guild_id "
-        "WHERE h.holder_id = ? AND (h.shares > 0 OR h.accrued > 0) "
+        "WHERE h.holder_id = ? AND h.shares > 0 "
         "ORDER BY h.shares DESC, h.guild_id",
         (holder_id,),
     )
@@ -318,7 +333,7 @@ async def own_share_entries(db: _Executor, guild_id: int, user_id: int):
 
 
 # ---------------------------------------------------------------------------
-# Moving shares and DragonCoin
+# Moving shares and currency
 # ---------------------------------------------------------------------------
 
 async def _add_shares(tx: _Executor, guild_id: int, holder_id: int, quantity: int) -> None:
@@ -331,8 +346,7 @@ async def _add_shares(tx: _Executor, guild_id: int, holder_id: int, quantity: in
 
 async def _remove_shares(tx: _Executor, guild_id: int, holder_id: int, quantity: int) -> None:
     """Takes shares off a holding, refusing to take more than it has. A holding
-    left with no shares and nothing accrued is deleted; one with dividends
-    still waiting stays, so they are paid when they reach a hundredth."""
+    left with no shares is deleted."""
     changed = await tx.execute_changes(
         "UPDATE share_holdings SET shares = shares - ? "
         "WHERE guild_id = ? AND holder_id = ? AND shares >= ?",
@@ -341,30 +355,32 @@ async def _remove_shares(tx: _Executor, guild_id: int, holder_id: int, quantity:
     if not changed:
         raise InsufficientQuantity(f"holder {holder_id} does not have {quantity} shares in {guild_id}")
     await tx.execute(
-        "DELETE FROM share_holdings WHERE guild_id = ? AND holder_id = ? AND shares = 0 AND accrued <= 0",
+        "DELETE FROM share_holdings WHERE guild_id = ? AND holder_id = ? AND shares = 0",
         (guild_id, holder_id),
     )
 
 
-async def _pay_dragoncoin(tx: _Executor, user_id: int, cents: int) -> None:
-    await ensure_user_row(tx, user_id)
-    await tx.execute(
-        "UPDATE users SET dragoncoin_cents = dragoncoin_cents + ? WHERE user_id = ?",
-        (cents, user_id),
-    )
+async def _charge(tx: _Executor, guild_id: int, user_id: int, cents: int) -> None:
+    """Takes `cents` of this server's currency from a player, refusing to
+    overdraw them."""
+    try:
+        await deduct_currency_balance(tx, guild_id, user_id, from_cents(cents))
+    except InsufficientQuantity:
+        have = await get_currency_balance(tx, guild_id, user_id)
+        raise ShareError(
+            f"That costs {await _money(tx, guild_id, from_cents(cents))}, "
+            f"but you have {await _money(tx, guild_id, have)}."
+        )
 
 
-async def _take_dragoncoin(tx: _Executor, user_id: int, cents: int) -> None:
-    """Charges a player DragonCoin, refusing to overdraw them."""
-    await ensure_user_row(tx, user_id)
-    changed = await tx.execute_changes(
-        "UPDATE users SET dragoncoin_cents = dragoncoin_cents - ? "
-        "WHERE user_id = ? AND dragoncoin_cents >= ?",
-        (cents, user_id, cents),
-    )
-    if not changed:
-        have = await get_dragoncoin_cents(tx, user_id)
-        raise ShareError(f"That costs {format_dragoncoin(cents)}, but you have {format_dragoncoin(have)}.")
+async def _pay_seller(tx: _Executor, guild_id: int, seller_id: int, cents: int, percent: float) -> float:
+    """Pays a player who sold shares to another player, less the Market Tax at
+    `percent`. Returns the tax taken, in currency.
+
+    Called once every share of the trade has moved: the tax is revenue, and
+    collect_revenue sizes the shareholders' slice of it by the shares that exist
+    at that moment."""
+    return await pay_market_seller(tx, guild_id, seller_id, cents * PLAYER_PRICE_SCALE // 100, percent)
 
 
 async def _consume(tx: _Executor, table: str, key: str, row_id: int, quantity: int) -> None:
@@ -464,8 +480,11 @@ async def plan_share_sell(
 class ShareTrade(NamedTuple):
     fills: list[ShareFill]
     total_cents: int
-    dragoncoin_after: int
+    balance_after: float     # this server's currency
     shares_after: int
+    # What a sale paid out of its total in Market Tax. A buyer pays none.
+    tax: float = 0.0
+    tax_percent: float = 0.0
 
 
 async def buy_shares(
@@ -484,7 +503,7 @@ async def buy_shares(
     fills, short = await plan_share_buy(tx, guild_id, buyer_id, quantity, max_price_cents, now)
     if short:
         on_sale = quantity - short
-        within = "" if max_price_cents is None else f" at {format_dragoncoin(max_price_cents)} or less"
+        within = "" if max_price_cents is None else f" at {await _money(tx, guild_id, from_cents(max_price_cents))} or less"
         raise ShareError(
             f"Only {on_sale:,} shares are for sale here{within}." if on_sale
             else f"No shares are for sale here{within}."
@@ -493,10 +512,11 @@ async def buy_shares(
     dearest = fills[-1].price_cents
     if max_price_cents is None and fills[0].price_cents != dearest:
         raise ShareError(
-            f"{quantity:,} shares would cost {format_dragoncoin(total)}, at up to {format_dragoncoin(dearest)} "
-            f"each. To buy them, add `max_price:{dearest / 100:.2f}`."
+            f"{quantity:,} shares would cost {await _money(tx, guild_id, from_cents(total))}, at up to "
+            f"{await _money(tx, guild_id, from_cents(dearest))} each. "
+            f"To buy them, add `max_price:{dearest / 100:.2f}`."
         )
-    await _take_dragoncoin(tx, buyer_id, total)
+    await _charge(tx, guild_id, buyer_id, total)
 
     for fill in fills:
         if fill.source == GOVERNMENT:
@@ -507,19 +527,20 @@ async def buy_shares(
             )
             if not changed:
                 raise InsufficientQuantity(f"the government's sale in {guild_id} ran out")
-            proceeds = currency_for(fill.total_cents)
             await tx.execute(
                 "UPDATE server_config SET treasury = treasury + ? WHERE guild_id = ?",
-                (proceeds, guild_id),
+                (from_cents(fill.total_cents), guild_id),
             )
-            await record_minted(tx, guild_id, proceeds)
         else:
             await _consume(tx, "share_listings", "listing_id", fill.row_id, fill.quantity)
             await _remove_shares(tx, guild_id, fill.counterparty, fill.quantity)
-            await _pay_dragoncoin(tx, fill.counterparty, fill.total_cents)
     await _add_shares(tx, guild_id, buyer_id, quantity)
+    percent = await market_tax_rate(tx, guild_id)
+    for fill in fills:
+        if fill.source == PLAYER:
+            await _pay_seller(tx, guild_id, fill.counterparty, fill.total_cents, percent)
     return ShareTrade(
-        fills, total, await get_dragoncoin_cents(tx, buyer_id), await held_shares(tx, guild_id, buyer_id)
+        fills, total, await get_currency_balance(tx, guild_id, buyer_id), await held_shares(tx, guild_id, buyer_id)
     )
 
 
@@ -527,8 +548,8 @@ async def sell_shares(
     tx: _Executor, guild_id: int, seller_id: int, quantity: int, min_price_cents: int | None = None,
 ) -> ShareTrade:
     """Sells `quantity` of the player's shares here into players' bids, all of
-    them or none, for at least `min_price_cents` each. The bids' escrowed
-    DragonCoin is the payment. A sale across several prices needs that limit,
+    them or none, for at least `min_price_cents` each before the Market Tax. The
+    bids' escrow is the payment. A sale across several prices needs that limit,
     and dividends are paid out first, as for buy_shares."""
     if quantity <= 0:
         raise ValueError("sell at least one share")
@@ -539,7 +560,7 @@ async def sell_shares(
     fills, short = await plan_share_sell(tx, guild_id, seller_id, quantity, min_price_cents)
     if short:
         bid_for = quantity - short
-        within = "" if min_price_cents is None else f" at {format_dragoncoin(min_price_cents)} or more"
+        within = "" if min_price_cents is None else f" at {await _money(tx, guild_id, from_cents(min_price_cents))} or more"
         raise ShareError(
             f"Only {bid_for:,} shares are bid for here{within}." if bid_for
             else f"Nobody is bidding for shares here{within}. `/shares list` offers yours."
@@ -548,16 +569,19 @@ async def sell_shares(
     lowest = fills[-1].price_cents
     if min_price_cents is None and fills[0].price_cents != lowest:
         raise ShareError(
-            f"{quantity:,} shares would bring {format_dragoncoin(total)}, at as little as "
-            f"{format_dragoncoin(lowest)} each. To sell them, add `min_price:{lowest / 100:.2f}`."
+            f"{quantity:,} shares would sell for {await _money(tx, guild_id, from_cents(total))}, at as little as "
+            f"{await _money(tx, guild_id, from_cents(lowest))} each. "
+            f"To sell them, add `min_price:{lowest / 100:.2f}`."
         )
     for fill in fills:
         await _consume(tx, "share_orders", "order_id", fill.row_id, fill.quantity)
         await _add_shares(tx, guild_id, fill.counterparty, fill.quantity)
     await _remove_shares(tx, guild_id, seller_id, quantity)
-    await _pay_dragoncoin(tx, seller_id, total)
+    percent = await market_tax_rate(tx, guild_id)
+    tax = await _pay_seller(tx, guild_id, seller_id, total, percent)
     return ShareTrade(
-        fills, total, await get_dragoncoin_cents(tx, seller_id), await held_shares(tx, guild_id, seller_id)
+        fills, total, await get_currency_balance(tx, guild_id, seller_id),
+        await held_shares(tx, guild_id, seller_id), tax, percent,
     )
 
 
@@ -601,11 +625,11 @@ async def list_shares(tx: _Executor, guild_id: int, seller_id: int, quantity: in
 
 async def order_shares(tx: _Executor, guild_id: int, buyer_id: int, quantity: int, price_cents: int) -> int:
     """Bids for `quantity` shares at `price_cents` each, escrowing the
-    DragonCoin. Returns the order's id."""
+    currency. Returns the order's id."""
     if quantity <= 0 or price_cents <= 0:
         raise ValueError("an order needs a quantity and a price")
     await _check_entry_limit(tx, guild_id, buyer_id, ORDER)
-    await _take_dragoncoin(tx, buyer_id, quantity * price_cents)
+    await _charge(tx, guild_id, buyer_id, quantity * price_cents)
     return await tx.execute(
         "INSERT INTO share_orders (guild_id, buyer_id, quantity, price_cents, expires_at) "
         "VALUES (?, ?, ?, ?, datetime('now', ?))",
@@ -615,11 +639,11 @@ async def order_shares(tx: _Executor, guild_id: int, buyer_id: int, quantity: in
 
 async def refund_share_order(tx: _Executor, order) -> int:
     """Hands what is left of an order's escrow back and deletes it; returns the
-    refund. The one place an order's DragonCoin goes back: cancel, expiry and
-    guild removal all come here."""
+    refund in cents. The one place an order's currency goes back: cancel, expiry
+    and guild removal all come here."""
     await tx.execute("DELETE FROM share_orders WHERE order_id = ?", (order["order_id"],))
     refund = order["quantity"] * order["price_cents"]
-    await _pay_dragoncoin(tx, order["buyer_id"], refund)
+    await adjust_currency_balance(tx, order["guild_id"], order["buyer_id"], from_cents(refund))
     return refund
 
 
@@ -657,7 +681,7 @@ async def expire_share_entries(tx: _Executor, guild_id: int):
     """Clears every expired entry on one server's share books, as (listings,
     [(order, refund)]). Expired rows are already off the book - every read
     spells LIVE_ENTRY_SQL - so this only tidies them away and hands bids'
-    DragonCoin back."""
+    currency back."""
     listings = await tx.fetchall(
         "SELECT * FROM share_listings WHERE guild_id = ? AND expires_at <= datetime('now') "
         "ORDER BY listing_id",
@@ -676,7 +700,7 @@ async def expire_share_entries(tx: _Executor, guild_id: int):
 
 async def withdraw_share_books(tx: _Executor, guild_id: int) -> int:
     """Takes every entry off a server's share books when the bot is removed,
-    handing bids' DragonCoin back - the reason cogs/mining.py:
+    handing bids' currency back - the reason cogs/mining.py:
     _withdraw_guild_market gives for the player market. The shares themselves
     stay with their holders. Returns how many rows were withdrawn."""
     withdrawn = await tx.execute_changes("DELETE FROM share_listings WHERE guild_id = ?", (guild_id,))
@@ -734,8 +758,9 @@ async def open_share_sale(
         floor = await share_price_floor(tx, guild_id, now)
         if price_cents < floor:
             raise GovernmentError(
-                f"A share can't sell for less than {format_dragoncoin(floor)}: three months of its "
-                "dividends at last week's revenue."
+                f"A share can't sell for less than {await _money(tx, guild_id, from_cents(floor))}"
+                + ("." if floor == MIN_PRICE_FLOOR_CENTS
+                   else ": three months of its dividends at last week's revenue.")
             )
     await tx.execute(
         "UPDATE server_config SET share_sale_quantity = ?, share_sale_price_cents = ? WHERE guild_id = ?",
@@ -755,9 +780,8 @@ async def buy_back_shares(
 ) -> Buyback:
     """The Mayor buys up to `quantity` listed shares, cheapest first, at no more
     than `max_price_cents` each and never more than buyback_limit_cents, and
-    retires them. Paid out of the treasury through spend_treasury, which burns
-    it; the sellers receive DragonCoin. Dividends are paid out first, as for
-    buy_shares."""
+    retires them. The treasury pays the sellers (take_from_treasury), with no
+    Market Tax. Dividends are paid out first, as for buy_shares."""
     await ensure_server_row(tx, guild_id)
     await require_office(tx, guild_id, actor_id, MAYOR)
     if quantity <= 0:
@@ -778,15 +802,17 @@ async def buy_back_shares(
         remaining -= take
     if not fills:
         capped = " (the most the government may pay)" if limit < max_price_cents else ""
-        raise GovernmentError(f"No shares are listed at {format_dragoncoin(limit)}{capped} or less.")
+        raise GovernmentError(
+            f"No shares are listed at {await _money(tx, guild_id, from_cents(limit))}{capped} or less."
+        )
 
     await pay_dividends(tx, guild_id)
-    cost = currency_for(fills_total_cents(fills))
-    await spend_treasury(tx, guild_id, cost, slot_credit=0.0)
+    cost = from_cents(fills_total_cents(fills))
+    await take_from_treasury(tx, guild_id, cost)
     for fill in fills:
         await _consume(tx, "share_listings", "listing_id", fill.row_id, fill.quantity)
         await _remove_shares(tx, guild_id, fill.counterparty, fill.quantity)
-        await _pay_dragoncoin(tx, fill.counterparty, fill.total_cents)
+        await adjust_currency_balance(tx, guild_id, fill.counterparty, from_cents(fill.total_cents))
     return Buyback(fills, cost, limit)
 
 
@@ -801,19 +827,19 @@ async def guilds_with_dividends(db: _Executor) -> list[int]:
     return [row["guild_id"] for row in rows]
 
 
-async def pay_dividends(tx: _Executor, guild_id: int) -> dict[int, int]:
-    """Shares the dividend pool out to this server's holders in proportion to
-    their shares, then turns every whole hundredth of a DragonCoin each holder
-    has accrued into DragonCoin. Returns holder_id -> hundredths paid.
+async def pay_dividends(tx: _Executor, guild_id: int) -> dict[int, float]:
+    """Pays the dividend pool out to this server's holders in proportion to
+    their shares. Returns holder_id -> currency paid.
 
     Run hourly, and by every trade and buyback before it moves a share: the
     split is by who holds shares now, so anything that changes that has to pay
     out what is already owed first.
 
-    Accrued exactly rather than split in whole cents (see the module
-    docstring). If nobody holds a share any more - all bought back - what was
-    set aside goes back to the government, where it would have gone without
-    them.
+    Split exactly rather than in whole cents (see the module docstring). A
+    holder who has left the server is paid all the same; the balance is here
+    for them if they return. If nobody holds a share any more - all bought
+    back - what was set aside goes back to the government, where it would have
+    gone without them.
     """
     cfg = await tx.fetchone("SELECT dividend_pool FROM server_config WHERE guild_id = ?", (guild_id,))
     pool = cfg["dividend_pool"] if cfg else 0.0
@@ -832,29 +858,14 @@ async def pay_dividends(tx: _Executor, guild_id: int) -> dict[int, int]:
             (guild_id,),
         )
         return {}
-    for row in holders:
-        await tx.execute(
-            "UPDATE share_holdings SET accrued = accrued + ? WHERE guild_id = ? AND holder_id = ?",
-            (pool * row["shares"] / total, guild_id, row["holder_id"]),
-        )
     await tx.execute("UPDATE server_config SET dividend_pool = 0 WHERE guild_id = ?", (guild_id,))
-
     paid = {}
-    ready = await tx.fetchall(
-        "SELECT holder_id, accrued FROM share_holdings WHERE guild_id = ? AND accrued >= ?",
-        (guild_id, CURRENCY_PER_CENT - _EPSILON),
-    )
-    for row in ready:
-        cents = int(row["accrued"] / CURRENCY_PER_CENT + _EPSILON)
-        if cents <= 0:
-            continue
-        converted = currency_for(cents)
+    for row in holders:
+        amount = pool * row["shares"] / total
+        await adjust_currency_balance(tx, guild_id, row["holder_id"], amount)
         await tx.execute(
-            "UPDATE share_holdings SET accrued = MAX(0, accrued - ?), "
-            "dividends_paid_cents = dividends_paid_cents + ? WHERE guild_id = ? AND holder_id = ?",
-            (converted, cents, guild_id, row["holder_id"]),
+            "UPDATE share_holdings SET dividends_paid = dividends_paid + ? WHERE guild_id = ? AND holder_id = ?",
+            (amount, guild_id, row["holder_id"]),
         )
-        await record_burned(tx, guild_id, converted)
-        await _pay_dragoncoin(tx, row["holder_id"], cents)
-        paid[row["holder_id"]] = cents
+        paid[row["holder_id"]] = amount
     return paid

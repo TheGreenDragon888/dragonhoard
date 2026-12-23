@@ -33,6 +33,7 @@ from utils.db_helpers import (
 from utils.betting import FOR, cancel_bet, closes_at_text, fetch_bet, open_bet, place_wager
 from utils.mining_pool import refill_pool
 from utils.production_ledger import record_mined, record_output, smelting_inputs
+from utils.shares import order_shares
 from web import queries
 
 GUILD = 4242
@@ -160,6 +161,16 @@ class EscrowPayloadTests(unittest.IsolatedAsyncioTestCase):
             await circulating_currency_for(self.db, GUILD),
             places=9,
         )
+
+    async def test_what_shares_hold_is_money_too_and_the_bot_agrees(self):
+        """A bid for shares and the dividend pool (1.5.2): currency that has left
+        its owner's balance, or not reached one yet."""
+        await self.db.execute("UPDATE server_config SET dividend_pool = 12.5 WHERE guild_id = ?", (GUILD,))
+        async with self.db.transaction() as tx:
+            await order_shares(tx, GUILD, USER, 4, 5_000)
+        payload = self.payload()
+        self.assertAlmostEqual(payload["servers"][str(GUILD)]["circulating_raw"], 1_012.5)
+        self.assertAlmostEqual(await circulating_currency_for(self.db, GUILD), 1_012.5)
 
     async def test_a_settled_bet_stops_being_counted_as_escrow(self):
         bet_id = await self.open_bet_staking(25_000)

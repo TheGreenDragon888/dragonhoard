@@ -640,6 +640,7 @@ class Database(_Executor):
                 conn.execute(
                     "ALTER TABLE government_tax_daily ADD COLUMN dividends REAL NOT NULL DEFAULT 0.0"
                 )
+            self._migrate_shares_to_currency(conn)
             personal_columns = {
                 row[1] for row in conn.execute("PRAGMA table_info(user_notifications)")
             }
@@ -1061,6 +1062,49 @@ class Database(_Executor):
     # message listing them, not five.
     SERVER_ONLY_RETURN_NOTICE = "market_server_only_returned"
     SERVER_ONLY_RETURN_LINES = 20
+
+    @staticmethod
+    def _migrate_shares_to_currency(conn: sqlite3.Connection):
+        """Shares were first built priced and paid in DragonCoin, and moved to
+        each server's own currency before 1.5.2 was released (docs/shares.md
+        section 5). So only a beta database can hold the old kind; it is known
+        by share_holdings.accrued, which this drops, so it runs once.
+
+        A price in hundredths of a DragonCoin becomes one in cents of currency
+        at the exchange's rate, as it stood then: 1,000 currency per DragonCoin,
+        so 0.01 of one is 10.00, or 1,000 cents. Dividends that were waiting to
+        reach 0.01 DragonCoin go into the holder's balance. Open bids are
+        withdrawn and their DragonCoin handed back rather than converted:
+        turning it into currency is what /exchange does, for a tax.
+
+        One transaction, since none of it is safe to repeat.
+        """
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(share_holdings)")}
+        if "accrued" not in columns:
+            return
+        conn.execute("BEGIN")
+        try:
+            conn.execute("UPDATE server_config SET share_sale_price_cents = share_sale_price_cents * 1000")
+            conn.execute("UPDATE share_listings SET price_cents = price_cents * 1000")
+            conn.execute(
+                "UPDATE users SET dragoncoin_cents = dragoncoin_cents + COALESCE("
+                "(SELECT SUM(quantity * price_cents) FROM share_orders WHERE buyer_id = users.user_id), 0)"
+            )
+            conn.execute("DELETE FROM share_orders")
+            conn.execute(
+                "INSERT INTO server_currency_balances (guild_id, user_id, balance) "
+                "SELECT guild_id, holder_id, accrued FROM share_holdings WHERE accrued > 0 "
+                "ON CONFLICT (guild_id, user_id) DO UPDATE SET balance = balance + excluded.balance"
+            )
+            conn.execute("ALTER TABLE share_holdings ADD COLUMN dividends_paid REAL NOT NULL DEFAULT 0.0")
+            conn.execute("UPDATE share_holdings SET dividends_paid = dividends_paid_cents * 10.0 + accrued")
+            conn.execute("DELETE FROM share_holdings WHERE shares = 0")
+            conn.execute("ALTER TABLE share_holdings DROP COLUMN accrued")
+            conn.execute("ALTER TABLE share_holdings DROP COLUMN dividends_paid_cents")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
     @staticmethod
     def _migrate_fee_share_to_steps(conn: sqlite3.Connection):

@@ -180,10 +180,10 @@ CREATE TABLE IF NOT EXISTS server_config (
     -- Server shares (1.5.2, utils/shares.py, docs/shares.md). share_ceiling is
     -- how many shares may exist, set by the Treasurer; the count that DOES exist
     -- is never stored but summed from share_holdings. share_sale_quantity and
-    -- share_sale_price_cents are the Mayor's open sale (price in hundredths of
-    -- a DragonCoin per share; 0 quantity = no sale). dividend_pool is revenue
-    -- set aside for shareholders and not yet paid out - held, not burned, so
-    -- circulating_currency counts it.
+    -- share_sale_price_cents are the Mayor's open sale (price per share in
+    -- cents of the server's currency; 0 quantity = no sale). dividend_pool is
+    -- revenue set aside for shareholders and not yet paid out - held, not
+    -- burned, so circulating_currency counts it.
     share_ceiling           INTEGER NOT NULL DEFAULT 0,
     share_ceiling_changed   TEXT,
     share_sale_quantity     INTEGER NOT NULL DEFAULT 0,
@@ -888,23 +888,20 @@ CREATE TABLE IF NOT EXISTS government_tax_daily (
 -- back. utils/shares.py: available_shares is the one place the reservation is
 -- subtracted.
 --
--- accrued is dividends paid to this holder and not yet turned into
--- DragonCoin, in the server's currency: dividends are converted a whole
--- hundredth of a DragonCoin at a time. Held, not burned, so
--- circulating_currency counts it. dividends_paid_cents is the lifetime total
--- of DragonCoin (hundredths) this holding has paid out, for /shares holdings.
+-- dividends_paid is everything this holding has been paid, in the server's
+-- currency, for /shares holdings. A record only: the money itself went into the
+-- holder's balance.
 CREATE TABLE IF NOT EXISTS share_holdings (
-    guild_id             INTEGER NOT NULL,
-    holder_id            INTEGER NOT NULL,
-    shares               INTEGER NOT NULL DEFAULT 0 CHECK (shares >= 0),
-    accrued              REAL NOT NULL DEFAULT 0.0,
-    dividends_paid_cents INTEGER NOT NULL DEFAULT 0,
+    guild_id       INTEGER NOT NULL,
+    holder_id      INTEGER NOT NULL,
+    shares         INTEGER NOT NULL DEFAULT 0 CHECK (shares >= 0),
+    dividends_paid REAL NOT NULL DEFAULT 0.0,
     PRIMARY KEY (guild_id, holder_id)
 );
 CREATE INDEX IF NOT EXISTS idx_share_holdings_holder ON share_holdings (holder_id);
 
--- A player's shares offered to the server's other members, at a price in
--- hundredths of a DragonCoin per share. Reserves shares in share_holdings
+-- A player's shares offered to the server's other members, at a price in cents
+-- of the server's currency per share. Reserves shares in share_holdings
 -- rather than escrowing them (see above). Expires like market_listings, and
 -- every read spells utils/market_book.py: LIVE_ENTRY_SQL.
 CREATE TABLE IF NOT EXISTS share_listings (
@@ -920,10 +917,9 @@ CREATE TABLE IF NOT EXISTS share_listings (
 CREATE INDEX IF NOT EXISTS idx_share_listings_book ON share_listings (guild_id, price_cents);
 CREATE INDEX IF NOT EXISTS idx_share_listings_expiry ON share_listings (expires_at);
 
--- A standing bid for a server's shares. THE DRAGONCOIN IS ESCROWED HERE,
--- deducted from users.dragoncoin_cents when the order is placed, for the
--- reason market_orders escrows currency: a bid that promises DragonCoin the
--- buyer has since spent cannot be filled.
+-- A standing bid for a server's shares, priced as listings are. THE CURRENCY IS
+-- ESCROWED HERE, deducted from the buyer's balance when the order is placed, as
+-- market_orders escrows it, and circulating_currency adds it back.
 CREATE TABLE IF NOT EXISTS share_orders (
     order_id    INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id    INTEGER NOT NULL,

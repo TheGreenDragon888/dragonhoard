@@ -81,12 +81,10 @@ price out of the server's currency; selling it mints the price back in, in
 whichever server it is sold. Within one server the two cancel; between servers
 it moves currency from one economy to another at par. See section 2.
 
-**Server shares (1.5.2) move a server's revenue to its shareholders** rather than
-to the Mayor's projects. A government sale is a faucet (the buyer's DragonCoin
-becomes this server's currency in the treasury) and every dividend is a burn
-(the currency becomes the holder's DragonCoin); what a share pays comes out of
-revenue the government would otherwise have spent, never from GDP, which is a
-measurement rather than money. See docs/shares.md.
+**Server shares (1.5.2) are neither.** They move currency between a player, the
+treasury and other players, and create or destroy none. What a share pays comes
+out of revenue the government would otherwise have spent and burned, never from
+GDP, which is a measurement rather than money. See docs/shares.md section 5.
 
 Faucets, meanwhile, should always be tied to genuine economic activity —
 mining, smelting, crafting, or trading — rather than passive presence.
@@ -515,7 +513,8 @@ tuning and as the eventual basis for exchange valuation — the following
 figures are worth tracking on an ongoing basis:
 
 - **Total currency in circulation** — all user currency balances within the
-  server, **plus the currency escrowed in open `/market order` bids**. That
+  server, **plus the currency escrowed in open `/market order` and
+  `/shares order` bids** (and in running bets, and what the government holds). That
   escrow has left a balance but not the economy: nothing was burned when it was
   placed, and cancelling returns every unit. A plain `SUM(balance)` would show a
   server's money supply shrinking every time somebody placed a bid and

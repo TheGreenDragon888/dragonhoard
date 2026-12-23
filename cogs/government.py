@@ -52,7 +52,7 @@ from data.materials import (
     enhancement_price,
     enhancement_speed,
 )
-from utils.betting import hours_until
+from utils.betting import from_cents, hours_until, to_cents
 from utils.db_helpers import (
     MACHINES,
     ensure_server_row,
@@ -74,7 +74,6 @@ from utils.embeds import (
 from utils.formatting import (
     DEFAULT_CURRENCY_EMOJI,
     format_currency,
-    format_dragoncoin,
     format_exact_currency,
     format_exact_price,
     format_price,
@@ -130,8 +129,8 @@ from utils.government import (
     voting_open,
 )
 from utils.responses import respond
-from utils.exchange import dragoncoin_cents
 from utils.shares import (
+    MAX_SHARE_PRICE,
     MAX_SHARES,
     buy_back_shares,
     open_share_sale,
@@ -712,19 +711,21 @@ class GovernmentCog(commands.Cog):
 
         await self._mayor_action(interaction, action)
 
-    @mayor_group.command(name="shares", description="Put new shares up for sale for DragonCoin, replacing any sale (0 withdraws it)")
+    @mayor_group.command(name="shares", description="Put new shares up for sale, replacing any sale (0 withdraws it)")
     @app_commands.describe(
         quantity="How many new shares, within the Treasurer's limit",
-        price="DragonCoin per share, to the nearest 0.01. Needed unless withdrawing",
+        price="Price per share, to the nearest 0.01. Needed unless withdrawing",
     )
     async def mayor_shares(
         self, interaction: discord.Interaction,
-        quantity: app_commands.Range[int, 0], price: float | None = None,
+        quantity: app_commands.Range[int, 0, MAX_SHARES],
+        price: app_commands.Range[float, 0.01, MAX_SHARE_PRICE] | None = None,
     ):
-        price_cents = dragoncoin_cents(price) if price is not None else 0
-        if quantity and price_cents < 1:
-            await self._refuse(interaction, "Give a price of at least 0.01 DragonCoin a share.")
+        if quantity and price is None:
+            await self._refuse(interaction, "Give a price per share.")
             return
+        price_cents = to_cents(price) if price is not None else 0
+        emoji = await self._currency_emoji(interaction.guild_id)
 
         async def action(tx):
             await open_share_sale(tx, interaction.guild_id, interaction.user.id, quantity, price_cents)
@@ -732,8 +733,9 @@ class GovernmentCog(commands.Cog):
                 return "🏛️ Share Sale Withdrawn", "No shares are for sale now.", None, []
             return (
                 "🏛️ Shares Offered",
-                f"**{quantity:,}** new {plural('share', quantity)} for sale at {format_dragoncoin(price_cents)} each. "
-                "Members buy them with `/shares buy`; the DragonCoin goes to the treasury.",
+                f"**{quantity:,}** new {plural('share', quantity)} for sale at "
+                f"{format_currency(from_cents(price_cents), emoji)} each. "
+                "Members buy them with `/shares buy`, and the treasury is paid.",
                 None, [],
             )
 
@@ -742,16 +744,14 @@ class GovernmentCog(commands.Cog):
     @mayor_group.command(name="buyback", description="Buy listed shares back with treasury money and retire them")
     @app_commands.describe(
         quantity="The most shares to buy back",
-        max_price="The most DragonCoin to pay per share, to the nearest 0.01",
+        max_price="The most to pay per share, to the nearest 0.01",
     )
     async def mayor_buyback(
         self, interaction: discord.Interaction,
-        quantity: app_commands.Range[int, 1], max_price: float,
+        quantity: app_commands.Range[int, 1, MAX_SHARES],
+        max_price: app_commands.Range[float, 0.01, MAX_SHARE_PRICE],
     ):
-        max_cents = dragoncoin_cents(max_price)
-        if max_cents < 1:
-            await self._refuse(interaction, "Give a price of at least 0.01 DragonCoin a share.")
-            return
+        max_cents = to_cents(max_price)
 
         async def action(tx):
             bought = await buy_back_shares(tx, interaction.guild_id, interaction.user.id, quantity, max_cents)

@@ -1441,6 +1441,101 @@ class UsersWithoutDragonCoinMigrationTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+class SharesToCurrencyMigrationTests(unittest.IsolatedAsyncioTestCase):
+    """Shares were priced and paid in DragonCoin on beta before 1.5.2 shipped in
+    each server's own currency. A database from then is told by
+    share_holdings.accrued and converted once, at the exchange's 1,000 to 1."""
+
+    ALICE, BOB, CARA = 901, 902, 903
+
+    async def asyncSetUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.path = str(Path(self._dir.name) / "old.db")
+
+        db = Database(self.path)
+        await db.init_schema()
+        db.close()
+
+        conn = sqlite3.connect(self.path)
+        conn.execute("DROP TABLE share_holdings")
+        conn.execute(
+            "CREATE TABLE share_holdings (guild_id INTEGER NOT NULL, holder_id INTEGER NOT NULL, "
+            "shares INTEGER NOT NULL DEFAULT 0 CHECK (shares >= 0), accrued REAL NOT NULL DEFAULT 0.0, "
+            "dividends_paid_cents INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, holder_id))"
+        )
+        conn.execute(
+            "INSERT INTO server_config (guild_id, share_ceiling, share_sale_quantity, share_sale_price_cents, "
+            "dividend_pool, treasury) VALUES (?, 20, 5, 13, 4.5, 100.0)", (GUILD,)
+        )
+        conn.executemany(
+            "INSERT INTO users (user_id, dragoncoin_cents) VALUES (?, ?)",
+            [(self.ALICE, 1_000), (self.BOB, 50), (self.CARA, 0)],
+        )
+        conn.execute("INSERT INTO server_currency_balances VALUES (?, ?, 7.0)", (GUILD, self.ALICE))
+        # Alice holds shares with 3.75 waiting, Bob holds some with none, and
+        # Cara sold hers with 2.50 still waiting.
+        conn.executemany(
+            "INSERT INTO share_holdings VALUES (?, ?, ?, ?, ?)",
+            [(GUILD, self.ALICE, 6, 3.75, 12), (GUILD, self.BOB, 2, 0.0, 0), (GUILD, self.CARA, 0, 2.5, 3)],
+        )
+        conn.execute(
+            "INSERT INTO share_listings (guild_id, seller_id, quantity, price_cents, expires_at) "
+            "VALUES (?, ?, 2, 20, datetime('now', '+1 day'))", (GUILD, self.ALICE)
+        )
+        conn.executemany(
+            "INSERT INTO share_orders (guild_id, buyer_id, quantity, price_cents, expires_at) "
+            "VALUES (?, ?, ?, ?, datetime('now', '+1 day'))",
+            [(GUILD, self.BOB, 3, 10), (GUILD, self.BOB, 1, 8), (GUILD, self.CARA, 2, 9)],
+        )
+        conn.commit()
+        conn.close()
+
+        self.db = Database(self.path)
+        await self.db.init_schema()
+
+    async def asyncTearDown(self):
+        self.db.close()
+        self._dir.cleanup()
+
+    async def rows(self, sql):
+        return [tuple(row) for row in await self.db.fetchall(sql)]
+
+    async def assertConverted(self):
+        self.assertEqual(
+            await self.rows("SELECT share_ceiling, share_sale_quantity, share_sale_price_cents, "
+                            "dividend_pool, treasury FROM server_config"),
+            [(20, 5, 13_000, 4.5, 100.0)],                    # 0.13 DragonCoin is 130.00
+        )
+        self.assertEqual(await self.rows("SELECT quantity, price_cents FROM share_listings"), [(2, 20_000)])
+        self.assertEqual(await self.rows("SELECT * FROM share_orders"), [])
+        self.assertEqual(
+            await self.rows("SELECT user_id, dragoncoin_cents FROM users ORDER BY user_id"),
+            [(self.ALICE, 1_000), (self.BOB, 50 + 38), (self.CARA, 18)],
+        )
+        self.assertEqual(
+            await self.rows("SELECT user_id, balance FROM server_currency_balances ORDER BY user_id"),
+            [(self.ALICE, 10.75), (self.CARA, 2.5)],
+        )
+        self.assertEqual(
+            await self.rows("SELECT holder_id, shares, dividends_paid FROM share_holdings ORDER BY holder_id"),
+            [(self.ALICE, 6, 123.75), (self.BOB, 2, 0.0)],     # 0.12 DragonCoin was 120.00
+        )
+
+    async def test_prices_dividends_and_bids_are_carried_over(self):
+        await self.assertConverted()
+
+    async def test_the_table_ends_up_as_a_new_one_has_it(self):
+        fresh = sqlite3.connect(":memory:")
+        fresh.executescript((Path(__file__).parent.parent / "database" / "schema.sql").read_text(encoding="utf-8"))
+        query = "SELECT name, type FROM pragma_table_info('share_holdings')"
+        self.assertEqual(await self.rows(query), fresh.execute(query).fetchall())
+        fresh.close()
+
+    async def test_opening_it_again_changes_nothing(self):
+        await self.db.init_schema()
+        await self.assertConverted()
+
+
 class SharesMigrationTests(unittest.IsolatedAsyncioTestCase):
     """Server shares (1.5.2) added five server_config columns, a column on
     government_tax_daily and three tables. A 1.5.1 database has none of them;

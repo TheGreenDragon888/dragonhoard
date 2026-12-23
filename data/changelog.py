@@ -74,14 +74,14 @@ _add(ChangelogVersion(
     released="2026-12-21",
     emoji="📈",
     color=GOVERNMENT_COLOR,
-    summary="Server shares: buy a slice of your server's revenue with DragonCoin",
-    headline="Buy shares of your server with DragonCoin and earn a slice of its revenue, forever.",
+    summary="Server shares: buy a slice of your server's revenue",
+    headline="Buy shares of your server and earn a slice of its revenue, forever.",
     entries=(
         ChangelogEntry(
             "📈 Server Shares",
-            "Each share earns 1% of the government's revenue forever, paid hourly in DragonCoin. "
+            "Each share earns 1% of the government's revenue forever, paid into your balance hourly. "
             "Buy with `/shares buy`, sell with `/shares sell`, and trade at your price with "
-            "`/shares list` and `/shares order`. You can only trade a server's shares in that server.",
+            "`/shares list` and `/shares order`. A server's shares cost its own currency and trade only there.",
         ),
         ChangelogEntry(
             "🏛️ Selling Shares",

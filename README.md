@@ -20,7 +20,7 @@ The core loop:
 4. **Reinvest** — smelt ore in the `/furnace` (or a hundred at a time in the `/blast` furnace), craft gear and drill upgrades in the `/factory`, press gems in the `/press`, and break things back down in the `/scrapper`. Every fee counts toward **mining slots**: another drill for everyone in the server.
 5. **Check the board** — `/jobboard` shows the task your server pays a bonus for today. It pays every time you finish it.
 6. **Bet on it** — `/bet open` stakes your currency on something happening; others back you or bet against you, and the winners split the pot. The bot takes no cut.
-7. **Elect a government** — every Thursday the server votes (`/vote`) for a **Mayor** and a **Treasurer**. The Treasurer sets fees and taxes; the Mayor spends them on projects and can sell bonds (`/bonds buy`) and shares (`/shares buy`). Each share earns a slice of the server's revenue in DragonCoin, forever. Admins don't set fees.
+7. **Elect a government** — every Thursday the server votes (`/vote`) for a **Mayor** and a **Treasurer**. The Treasurer sets fees and taxes; the Mayor spends them on projects and can sell bonds (`/bonds buy`) and shares (`/shares buy`). Each share earns a slice of the server's revenue, forever. Admins don't set fees.
 
 Look things up in-game with `/recipe` (the recipe book) or `/help` (also `/manual` or `/man`).
 
@@ -49,7 +49,7 @@ And `/honk` plays a honk. No further questions.
 | `/treasurer fee\|rate\|bondrate\|shares` | The Treasurer's settings |
 | `/mayor fund\|enhance\|queue\|slots\|bonanza\|bonds\|shares\|buyback` | The Mayor's projects and queue limits |
 | `/bonds buy\|holdings` | Lend the server currency, repaid out of its revenue |
-| `/shares status\|buy\|sell\|list\|order\|cancel\|holdings` | Own a slice of this server's revenue, bought and paid in DragonCoin |
+| `/shares status\|buy\|sell\|list\|order\|cancel\|holdings` | Own a slice of this server's revenue |
 | `/recipe factory\|furnace\|press\|scrapper` | The recipe book |
 | `/help`, `/manual`, `/man` | The in-Discord manual |
 | `/changelog [version]` | What changed in each release |

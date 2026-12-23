@@ -23,7 +23,6 @@ from utils.db_helpers import (
     ensure_user_row,
     get_currency_balance,
 )
-from utils.exchange import get_dragoncoin_cents
 from utils.market_book import ENTRY_LIFETIME_MODIFIER
 
 OWNER = 4242
@@ -171,8 +170,8 @@ class LeftWhileOfflineTests(GuildTestCase):
         for _ in range(2):  # on_ready fires again on every reconnect
             await self.cog.on_ready()
 
-        self.assertEqual(await get_dragoncoin_cents(self.db, OWNER), 5_000)
-        self.assertAlmostEqual(await get_currency_balance(self.db, LEFT, OWNER), 11.0)
+        # 1.00 they had, 50.00 held for shares and 10.00 held by the market order.
+        self.assertAlmostEqual(await get_currency_balance(self.db, LEFT, OWNER), 61.0)
         self.assertAlmostEqual(await get_currency_balance(self.db, KEPT, OWNER), 1.0)
         for table in ("share_orders", "market_orders"):
             left = await self.db.fetchall(f"SELECT guild_id FROM {table}")

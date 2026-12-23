@@ -171,9 +171,9 @@ including one that had switched the press off with a fee of 999.
 ## 3. Money flow - the invariant
 
 **Currency leaves the government only as a burn or as a bond repayment** - or,
-since 1.5.2, as a dividend or a share buyback, both of which are burns into
-DragonCoin (docs/shares.md section 5). Shareholders' slice of revenue is taken
-before the government sees it, so it never enters the treasury at all.
+since 1.5.2, as a share's dividend or buyback, paid to its holder (docs/shares.md
+section 5). Shareholders' slice of revenue is taken before the government sees
+it, so it never enters the treasury at all.
 
 - What is left of a fee after the Fee Share is handled exactly as a whole fee
   was before 1.4: burned, banked to the machine's level and counted toward
@@ -185,11 +185,12 @@ before the government sees it, so it never enters the treasury at all.
   currency is split between the seller and the government. And for the Exchange
   Tax, which is paid on top of the price a purchase burns, or split off the
   price a sale mints.
-- `spend_treasury` is the only way money leaves the treasury, and every caller
-  is a project or a share buyback, so every such payment is a burn (a project's
-  counts toward mining slots; a buyback's does not, since it buys the server
-  nothing it keeps). `pay_bondholders` is the only way money leaves the repayment pool.
-- `circulating_currency` adds the treasury and the pool back, for the reason it
+- `take_from_treasury` is the only way money leaves the treasury, and it has two
+  callers. `spend_treasury` is every project's: it burns what it takes, which
+  counts toward mining slots. A share buyback pays its sellers instead, and
+  counts toward none, since it buys the server nothing it keeps.
+  `pay_bondholders` is the only way money leaves the repayment pool.
+- `circulating_currency` adds the treasury and the pools back, for the reason it
   adds order and bet escrow back: the money has left players' balances, not the
   economy.
 
@@ -205,9 +206,17 @@ than an earlier one - what the Mayor spends of it is currency that leaves the
 economy where before it stayed in a player's balance, and what repays a bond
 goes from one player to another.
 
-**The one leak is the premium.** At the 5% cap a bond's premium is 5/105 -
+**A bond's premium is a leak.** At the 5% cap a bond's premium is 5/105 -
 4.76% - of what repays it, and that currency, which would have been burned,
 goes to a player. That ceiling is what `MAX_BOND_RATE_PERCENT` exists to hold.
+
+**Shares are a larger one** (1.5.2). Their slice of the Fee Share, at most 40%,
+would have been burned and goes to players instead. Against it, the price they
+paid for the shares went to the treasury for the Mayor to burn. For a share sold
+at the price floor, while revenue holds steady, those two come level after 13
+weeks (docs/shares.md section 4); from then on the server burns less than it
+would have without it. `MAX_SHARES` is the
+ceiling on it.
 
 At 100% Fee Share, machines stop levelling from use entirely and level only as fast
 as the Mayor funds them. That is a political choice the design leaves to the

@@ -178,12 +178,14 @@ clock, counted at the midnight that ends it, both lazily (`count_if_due`,
 utils/guild_helpers.py) by any command that depends on who holds office and by an
 hourly loop that also pays bondholders. The rule the module
 keeps: **currency leaves the government only as a burn or a bond repayment**
-(and, since 1.5.2, as a dividend or share buyback, both burns into DragonCoin).
+(and, since 1.5.2, as a share's dividend or buyback).
 Its revenue (the Fee Share, the Market Tax and the Exchange Tax) is held, not burned, in
 `treasury` or `repayment_pool`, so
 `circulating_currency` counts both (the same argument as order escrow);
-`spend_treasury` is the one way money leaves the treasury, and every caller is
-a project, so every such payment is a burn. The bond premium is the one leak.
+`take_from_treasury` is the one way money leaves the treasury. Every project
+calls it through `spend_treasury`, which burns what it takes; a share buyback is
+the only other caller, and pays the seller. Bond premiums and what shares pay out
+are the leaks.
 Bonds are integer cents split by `apportion()` like bet pots; live-bond
 queries spell `remaining_cents > 0` literally for `idx_government_bonds_owed`.
 A departed creditor's bonds are frozen, never voided, so kicking creditors
@@ -240,20 +242,23 @@ round trip in one server creates nothing; between servers currency moves at
 par, and the tax is a server's only lever on that. See docs/market.md section 2.
 
 **`utils/shares.py` + `cogs/shares.py`**: server shares (1.5.2). The government
-sells shares for DragonCoin; every share is identical and owed
-`SHARE_REVENUE_PERCENT` of the server's revenue forever. The return is
-REVENUE, never GDP (GDP is a measurement; paying out of it would print
-DragonCoin). `collect_revenue` takes the shareholders' slice off the top into
+sells shares for the server's own currency; every share is identical and owed
+`SHARE_REVENUE_PERCENT` of the server's revenue forever. They were priced in
+DragonCoin until the owner changed it before release, so that members invest
+without an exchange and outside investors pay the Exchange Tax on the way in.
+Shares mint and burn nothing: every payment moves currency from one holder to
+another. The return is REVENUE, never GDP (GDP is a measurement; paying out of
+it would print currency). `collect_revenue` takes the shareholders' slice off the top into
 `dividend_pool`, and `government_tax_daily` records `amount` (what the
 government kept, which the debt cap reads) apart from `dividends`. The hourly
-payout accrues exactly per holder and converts each whole hundredth of a
-DragonCoin, burning the currency. It splits by who holds shares at that moment,
+payout goes into holders' balances. It splits by who holds shares at that moment,
 so anything that moves or retires a share calls `pay_dividends` first, in the
-same transaction. `government_sale` is the only read of the Mayor's sale: it
+same transaction, and collects any Market Tax only once every share has moved.
+`government_sale` is the only read of the Mayor's sale: it
 enforces the ceiling and the price floor as they stand now. A buyback is held to
 `buyback_limit_cents`, which can be lower than the floor. A listing reserves shares in place
 (`available_shares` is the one place that is subtracted); an order escrows
-DragonCoin. Trading commands act only on the server they are run in - that is
+currency, which `circulating_currency` counts. Trading commands act only on the server they are run in - that is
 the owner's membership rule. The Treasurer's ceiling and the Mayor's sale and
 buyback are in `cogs/government.py`; `end_mayor_sales` ends both sales whenever
 the Mayor changes. See docs/shares.md.
