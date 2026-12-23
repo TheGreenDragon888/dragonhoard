@@ -683,8 +683,8 @@ _add(ManualSection(
     ),
     commands=(
         ManualCommand("/shares status", "/shares status", "Shares, sale, prices and yours."),
-        ManualCommand("/shares buy", "/shares buy <quantity>", "Buy, cheapest first, from players or the government."),
-        ManualCommand("/shares sell", "/shares sell <quantity>", "Sell to the highest bids."),
+        ManualCommand("/shares buy", "/shares buy <quantity> [max_price]", "Buy, cheapest first, from players or the government."),
+        ManualCommand("/shares sell", "/shares sell <quantity> [min_price]", "Sell to the highest bids."),
         ManualCommand("/shares list", "/shares list <quantity> <price>", "Offer shares at your price."),
         ManualCommand("/shares order", "/shares order <quantity> <price>", "Bid at your price. The DragonCoin is held."),
         ManualCommand("/shares cancel", "/shares cancel <entry>", "Withdraw a listing or order."),
@@ -699,7 +699,7 @@ _add(ManualSection(
     tips=(
         "Dividends turn into DragonCoin every 0.01. Listed shares keep earning until sold.",
         "The **price floor** is three months of a share's dividends at last week's revenue. New shares "
-        "can't sell below it, and buybacks can't pay above it.",
+        "can't sell below it. Buybacks can't pay above it, or above what a share earned in the last three months.",
         "Leaving keeps your shares and dividends, but you can't trade them until you return.",
     ),
 ))

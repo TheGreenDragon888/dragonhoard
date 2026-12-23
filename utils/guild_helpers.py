@@ -9,6 +9,8 @@ import time
 
 import discord
 
+from utils.government import count_election
+
 log = logging.getLogger("dragonhoard")
 
 # How long one member request may take before the count falls back (see
@@ -87,3 +89,36 @@ async def human_member_count(guild: discord.Guild) -> int:
     count = sum(1 for member in members if not member.bot)
     _member_counts[guild.id] = (count, now + MEMBER_COUNT_CACHE_SECONDS)
     return count
+
+
+def _membership_check(guild: discord.Guild | None):
+    """An is_member callable for count_election, or None when the guild isn't
+    reachable. The member cache is off (bot.py), so this asks Discord. An
+    error other than "not a member" counts as present: a Discord hiccup must
+    not cost somebody an office they won."""
+    if guild is None:
+        return None
+
+    async def is_member(user_id: int) -> bool:
+        try:
+            await guild.fetch_member(user_id)
+            return True
+        except discord.NotFound:
+            return False
+        except discord.HTTPException:
+            return True
+
+    return is_member
+
+
+async def count_if_due(db, guild: discord.Guild | None, guild_id: int) -> None:
+    """Counts a finished vote that nobody has counted yet (utils/government.py:
+    count_election), so a command that depends on who holds office sees the
+    result. Asks Discord about the winners, so never call it inside a
+    transaction."""
+    try:
+        await count_election(db, guild_id, is_member=_membership_check(guild))
+    except Exception:
+        # A failed count is retried by the next command or the next loop tick;
+        # it is not worth failing the command that happened to trigger it.
+        log.exception("Counting the election in guild %s failed.", guild_id)

@@ -3,8 +3,8 @@ cogs/shares.py
 
 Implements server shares (1.5.2):
   - /shares status                     - this server's shares, sale, best prices
-  - /shares buy <quantity>             - from players' listings and the government's sale
-  - /shares sell <quantity>            - into players' bids
+  - /shares buy <quantity> [max_price] - from players' listings and the government's sale
+  - /shares sell <quantity> [min_price] - into players' bids
   - /shares list <quantity> <price>    - offer yours to other members
   - /shares order <quantity> <price>   - bid for shares, DragonCoin held
   - /shares cancel <entry>             - withdraw one of your listings or orders
@@ -37,6 +37,7 @@ from utils.embeds import GOVERNMENT_COLOR, add_multi_field, footer_with, make_em
 from utils.exchange import dragoncoin_cents, get_dragoncoin_cents
 from utils.formatting import format_currency, format_dragoncoin, plural
 from utils.government import SHARE_REVENUE_PERCENT, GovernmentError
+from utils.guild_helpers import count_if_due
 from utils.notifications import post_user_notification
 from utils.receipts import build_action_receipt, dragoncoin_line
 from utils.responses import respond
@@ -83,6 +84,13 @@ def _fill_lines(fills) -> list[str]:
     return lines
 
 
+def _best_price(cents: int | None, quantity: int) -> str:
+    """The best price on one side of the book and how many shares are at it."""
+    if cents is None:
+        return "—"
+    return f"{format_dragoncoin(cents)} · {quantity:,} {plural('share', quantity)}"
+
+
 def _shares_line(quantity: int, after: int, *, gained: bool) -> str:
     return f"{SHARES_EMOJI} **{quantity:,}** ({after:,} {'total' if gained else 'remaining'})"
 
@@ -120,6 +128,9 @@ class SharesCog(commands.Cog):
             await self._refuse(interaction, NOT_IN_A_SERVER)
             return
         guild_id, user_id = interaction.guild_id, interaction.user.id
+        # A sale ends with its Mayor (end_mayor_sales), so a finished vote is
+        # counted before one is shown.
+        await count_if_due(self.db, interaction.guild, guild_id)
         status = await share_status(self.db, guild_id)
         emoji = status.currency_emoji
         held = await held_shares(self.db, guild_id, user_id)
@@ -137,6 +148,11 @@ class SharesCog(commands.Cog):
                 f"**Government sale:** {status.sale_quantity:,} at "
                 f"{format_dragoncoin(status.sale_price_cents)} each · `/shares buy`"
             )
+        elif status.sale_paused:
+            embed.description = (
+                f"**Government sale paused:** its price, {format_dragoncoin(status.sale_price_cents)}, "
+                "is under the price floor."
+            )
         else:
             embed.description = "No government sale right now."
 
@@ -150,8 +166,8 @@ class SharesCog(commands.Cog):
         embed.add_field(
             name="Best price",
             value=(
-                f"Ask {format_dragoncoin(status.best_ask_cents) if status.best_ask_cents else '—'}\n"
-                f"Bid {format_dragoncoin(status.best_bid_cents) if status.best_bid_cents else '—'}"
+                f"Ask {_best_price(status.best_ask_cents, status.best_ask_quantity)}\n"
+                f"Bid {_best_price(status.best_bid_cents, status.best_bid_quantity)}"
             ),
             inline=True,
         )
@@ -178,14 +194,26 @@ class SharesCog(commands.Cog):
     # -----------------------------------------------------------------------
 
     @shares_group.command(name="buy", description="Buy this server's shares, cheapest first")
-    @app_commands.describe(quantity="How many shares")
-    async def shares_buy(self, interaction: discord.Interaction, quantity: app_commands.Range[int, 1]):
+    @app_commands.describe(
+        quantity="How many shares",
+        max_price="The most DragonCoin to pay per share. Needed only to buy at more than one price",
+    )
+    async def shares_buy(
+        self, interaction: discord.Interaction,
+        quantity: app_commands.Range[int, 1], max_price: float | None = None,
+    ):
         if interaction.guild_id is None:
             await self._refuse(interaction, NOT_IN_A_SERVER)
             return
+        max_cents = None
+        if max_price is not None:
+            max_cents = await self._price(interaction, max_price)
+            if max_cents is None:
+                return
+        await count_if_due(self.db, interaction.guild, interaction.guild_id)
         try:
             async with self.db.transaction() as tx:
-                trade = await buy_shares(tx, interaction.guild_id, interaction.user.id, quantity)
+                trade = await buy_shares(tx, interaction.guild_id, interaction.user.id, quantity, max_cents)
         except GovernmentError as exc:
             await self._refuse(interaction, str(exc))
             return
@@ -204,14 +232,25 @@ class SharesCog(commands.Cog):
         await respond(interaction, self.db, embed=embed)
 
     @shares_group.command(name="sell", description="Sell your shares here to the highest bids")
-    @app_commands.describe(quantity="How many shares")
-    async def shares_sell(self, interaction: discord.Interaction, quantity: app_commands.Range[int, 1]):
+    @app_commands.describe(
+        quantity="How many shares",
+        min_price="The least DragonCoin to take per share. Needed only to sell at more than one price",
+    )
+    async def shares_sell(
+        self, interaction: discord.Interaction,
+        quantity: app_commands.Range[int, 1], min_price: float | None = None,
+    ):
         if interaction.guild_id is None:
             await self._refuse(interaction, NOT_IN_A_SERVER)
             return
+        min_cents = None
+        if min_price is not None:
+            min_cents = await self._price(interaction, min_price)
+            if min_cents is None:
+                return
         try:
             async with self.db.transaction() as tx:
-                trade = await sell_shares(tx, interaction.guild_id, interaction.user.id, quantity)
+                trade = await sell_shares(tx, interaction.guild_id, interaction.user.id, quantity, min_cents)
         except GovernmentError as exc:
             await self._refuse(interaction, str(exc))
             return

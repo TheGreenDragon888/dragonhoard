@@ -20,20 +20,26 @@ from database.db import Database
 from utils.db_helpers import circulating_currency_for, ensure_server_row, ensure_user_row
 from utils.exchange import get_dragoncoin_cents
 from utils.government import (
+    SHARE_REVENUE_PERCENT,
     GovernmentError,
     collect_revenue,
+    due_voting_day,
     game_now,
     member_left,
     outstanding_shares,
+    prune_revenue_history,
 )
 from utils.shares import (
     MAX_OPEN_SHARE_LISTINGS,
     MAX_SHARES,
+    SHARE_FLOOR_WEEKS,
     ShareError,
     available_shares,
     buy_back_shares,
     buy_shares,
+    buyback_limit_cents,
     cancel_share_entry,
+    currency_for,
     expire_share_entries,
     held_shares,
     list_shares,
@@ -44,6 +50,8 @@ from utils.shares import (
     sell_shares,
     set_share_ceiling,
     share_price_floor,
+    share_status,
+    trailing_revenue,
     withdraw_share_books,
 )
 
@@ -117,13 +125,22 @@ class _SharesTestCase(unittest.IsolatedAsyncioTestCase):
         async with self.db.transaction() as tx:
             return await func(tx, *args, **kwargs)
 
+    async def revenue_days_ago(self, days, amount, guild=GUILD):
+        day = (game_now().date() - timedelta(days=days)).isoformat()
+        await self.db.execute(
+            "INSERT INTO government_tax_daily (guild_id, day, amount) VALUES (?, ?, ?) "
+            "ON CONFLICT (guild_id, day) DO UPDATE SET amount = amount + excluded.amount",
+            (guild, day, amount),
+        )
+
     async def week_of_revenue(self, amount, guild=GUILD):
         """`amount` of revenue recorded yesterday, inside the floor's window."""
-        yesterday = (game_now().date() - timedelta(days=1)).isoformat()
-        await self.db.execute(
-            "INSERT INTO government_tax_daily (guild_id, day, amount) VALUES (?, ?, ?)",
-            (guild, yesterday, amount),
-        )
+        await self.revenue_days_ago(1, amount, guild)
+
+    async def steady_revenue(self, amount, guild=GUILD):
+        """`amount` in each of the weeks a buyback's limit averages."""
+        for week in range(SHARE_FLOOR_WEEKS):
+            await self.revenue_days_ago(1 + 7 * week, amount, guild)
 
 
 class CeilingTests(_SharesTestCase):
@@ -167,6 +184,25 @@ class SaleTests(_SharesTestCase):
         with self.assertRaises(GovernmentError):
             await self.tx(open_share_sale, GUILD, MAYOR_ID, 5, 12)
         await self.tx(open_share_sale, GUILD, MAYOR_ID, 5, 13)
+
+    async def test_it_sells_nothing_while_its_price_is_under_the_floor(self):
+        await self.tx(open_share_sale, GUILD, MAYOR_ID, 5, 10)
+        await self.week_of_revenue(1000.0)                     # the floor is now 0.13
+        with self.assertRaisesRegex(ShareError, "No shares are for sale here"):
+            await self.tx(buy_shares, GUILD, ALICE, 1)
+        status = await share_status(self.db, GUILD)
+        self.assertEqual((status.sale_quantity, status.sale_paused, status.best_ask_cents), (0, True, None))
+        # Reopened at the floor, it sells again.
+        await self.tx(open_share_sale, GUILD, MAYOR_ID, 5, 13)
+        await self.tx(buy_shares, GUILD, ALICE, 1)
+        self.assertFalse((await share_status(self.db, GUILD)).sale_paused)
+
+    async def test_a_paused_sale_resumes_when_the_floor_falls_back(self):
+        await self.tx(open_share_sale, GUILD, MAYOR_ID, 5, 10)
+        await self.week_of_revenue(1000.0)
+        self.assertTrue((await share_status(self.db, GUILD)).sale_paused)
+        await self.db.execute("DELETE FROM government_tax_daily")
+        await self.tx(buy_shares, GUILD, ALICE, 5)
 
     async def test_the_floor_counts_the_shareholders_slice_too(self):
         yesterday = (game_now().date() - timedelta(days=1)).isoformat()
@@ -240,6 +276,70 @@ class BookTests(_SharesTestCase):
             await self.tx(buy_shares, GUILD, ALICE, 3)
         self.assertEqual(await held_shares(self.db, GUILD, BOB), 5)
 
+    async def test_a_purchase_at_several_prices_is_quoted_before_it_is_made(self):
+        await self.grant(BOB, 5)
+        await self.tx(list_shares, GUILD, BOB, 1, 1)
+        await self.tx(list_shares, GUILD, BOB, 4, 2_000)
+        with self.assertRaises(ShareError) as refused:
+            await self.tx(buy_shares, GUILD, ALICE, 5)
+        self.assertIn("80.01", str(refused.exception))
+        self.assertIn("`max_price:20.00`", str(refused.exception))
+        self.assertEqual((await self.dc(ALICE), await held_shares(self.db, GUILD, ALICE)), (STARTING_DC, 0))
+        # The limit it names accepts exactly what it quoted.
+        trade = await self.tx(buy_shares, GUILD, ALICE, 5, 2_000)
+        self.assertEqual(trade.total_cents, 8_001)
+
+    async def test_a_purchase_at_one_price_needs_no_limit(self):
+        await self.grant(BOB, 5)
+        await self.tx(list_shares, GUILD, BOB, 2, 10)
+        await self.tx(list_shares, GUILD, BOB, 3, 10)
+        self.assertEqual((await self.tx(buy_shares, GUILD, ALICE, 5)).total_cents, 50)
+
+    async def test_a_purchase_never_goes_over_its_limit(self):
+        await self.grant(BOB, 5)
+        await self.tx(list_shares, GUILD, BOB, 1, 10)
+        await self.tx(list_shares, GUILD, BOB, 4, 11)
+        with self.assertRaisesRegex(ShareError, "Only 1 shares are for sale here at .* or less"):
+            await self.tx(buy_shares, GUILD, ALICE, 2, 10)
+        with self.assertRaisesRegex(ShareError, "No shares are for sale here at .* or less"):
+            await self.tx(buy_shares, GUILD, ALICE, 1, 9)
+        self.assertEqual((await self.tx(buy_shares, GUILD, ALICE, 1, 10)).total_cents, 10)
+
+    async def test_the_limit_holds_the_governments_sale_too(self):
+        await self.tx(open_share_sale, GUILD, MAYOR_ID, 5, 10)
+        with self.assertRaisesRegex(ShareError, "No shares are for sale here at"):
+            await self.tx(buy_shares, GUILD, ALICE, 1, 9)
+
+    async def test_a_sale_at_several_prices_is_quoted_before_it_is_made(self):
+        await self.grant(BOB, 5)
+        await self.tx(order_shares, GUILD, ALICE, 1, 500)
+        await self.tx(order_shares, GUILD, CARA, 4, 1)
+        with self.assertRaises(ShareError) as refused:
+            await self.tx(sell_shares, GUILD, BOB, 5)
+        self.assertIn("5.04", str(refused.exception))
+        self.assertIn("`min_price:0.01`", str(refused.exception))
+        self.assertEqual((await self.dc(BOB), await held_shares(self.db, GUILD, BOB)), (STARTING_DC, 5))
+        with self.assertRaisesRegex(ShareError, "Only 1 shares are bid for here at .* or more"):
+            await self.tx(sell_shares, GUILD, BOB, 2, 2)
+        self.assertEqual((await self.tx(sell_shares, GUILD, BOB, 5, 1)).total_cents, 504)
+
+    async def test_the_status_counts_the_shares_at_the_best_prices(self):
+        await self.grant(BOB, 9)
+        await self.tx(list_shares, GUILD, BOB, 1, 10)
+        await self.tx(list_shares, GUILD, BOB, 2, 10)
+        await self.tx(list_shares, GUILD, BOB, 4, 90)
+        await self.tx(order_shares, GUILD, ALICE, 3, 8)
+        await self.tx(order_shares, GUILD, CARA, 6, 7)
+        status = await share_status(self.db, GUILD)
+        self.assertEqual((status.best_ask_cents, status.best_ask_quantity), (10, 3))
+        self.assertEqual((status.best_bid_cents, status.best_bid_quantity), (8, 3))
+        # The government's sale counts at the same price, and replaces a dearer best.
+        await self.tx(open_share_sale, GUILD, MAYOR_ID, 5, 10)
+        self.assertEqual((await share_status(self.db, GUILD)).best_ask_quantity, 8)
+        await self.tx(open_share_sale, GUILD, MAYOR_ID, 5, 9)
+        status = await share_status(self.db, GUILD)
+        self.assertEqual((status.best_ask_cents, status.best_ask_quantity), (9, 5))
+
     async def test_a_listing_reserves_its_shares_and_they_keep_earning(self):
         await self.grant(BOB, 5)
         await self.tx(list_shares, GUILD, BOB, 4, 10)
@@ -255,7 +355,7 @@ class BookTests(_SharesTestCase):
         await self.tx(order_shares, GUILD, ALICE, 3, 20)
         await self.tx(order_shares, GUILD, CARA, 3, 25)
         self.assertEqual(await self.dc(ALICE), STARTING_DC - 60)
-        trade = await self.tx(sell_shares, GUILD, BOB, 4)
+        trade = await self.tx(sell_shares, GUILD, BOB, 4, 20)
         self.assertEqual(trade.total_cents, 3 * 25 + 1 * 20)
         self.assertEqual(await self.dc(BOB), STARTING_DC + 95)
         self.assertEqual(await held_shares(self.db, GUILD, CARA), 3)
@@ -320,7 +420,7 @@ class BookTests(_SharesTestCase):
 class BuybackTests(_SharesTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        await self.week_of_revenue(1000.0)                     # a floor of 0.13 DC
+        await self.steady_revenue(1000.0)                      # a floor of 0.13 DC
         await self.set(treasury=1_000.0)
         await self.grant(BOB, 6)
 
@@ -342,6 +442,46 @@ class BuybackTests(_SharesTestCase):
             await self.tx(buy_back_shares, GUILD, MAYOR_ID, 1, 500)
         self.assertEqual(await outstanding_shares(self.db, GUILD), 6)
 
+    async def test_at_steady_revenue_its_limit_is_the_floor(self):
+        self.assertEqual(await share_price_floor(self.db, GUILD), 13)
+        self.assertEqual(await buyback_limit_cents(self.db, GUILD), 13)
+
+    async def test_a_good_week_does_not_raise_its_limit_to_the_floor(self):
+        await self.week_of_revenue(4000.0)
+        self.assertEqual(await share_price_floor(self.db, GUILD), 65)
+        # 17,000 over 13 weeks: one share earned 170, 0.17 DC.
+        self.assertEqual(await buyback_limit_cents(self.db, GUILD), 17)
+        await self.tx(list_shares, GUILD, BOB, 1, 18)
+        with self.assertRaises(GovernmentError):
+            await self.tx(buy_back_shares, GUILD, MAYOR_ID, 1, 500)
+
+    async def test_after_a_bad_week_its_limit_is_the_floor(self):
+        await self.db.execute(
+            "DELETE FROM government_tax_daily WHERE day = ?",
+            ((game_now().date() - timedelta(days=1)).isoformat(),),
+        )
+        self.assertEqual(await share_price_floor(self.db, GUILD), 1)
+        self.assertEqual(await buyback_limit_cents(self.db, GUILD), 1)
+
+    async def test_holders_cannot_profit_from_tax_they_pay_themselves(self):
+        """Every share there can be, held by one group that pays the server a
+        tax and is bought out at the limit it raised."""
+        tax = 5_000.0
+        before = await buyback_limit_cents(self.db, GUILD)
+        await self.week_of_revenue(tax)
+        raised = await buyback_limit_cents(self.db, GUILD) - before
+        dividends = tax * MAX_SHARES * SHARE_REVENUE_PERCENT / 100
+        returned = dividends + currency_for(raised * MAX_SHARES)
+        self.assertEqual((dividends, returned), (2_000.0, 4_000.0))
+        self.assertLess(returned, tax)
+
+    async def test_the_history_it_reads_is_never_pruned(self):
+        oldest = SHARE_FLOOR_WEEKS * 7
+        before = await trailing_revenue(self.db, GUILD, days=oldest)
+        await self.revenue_days_ago(oldest, 700.0)
+        await prune_revenue_history(self.db)
+        self.assertAlmostEqual(await trailing_revenue(self.db, GUILD, days=oldest), before + 700.0)
+
     async def test_only_the_mayor_and_only_what_the_treasury_holds(self):
         await self.tx(list_shares, GUILD, BOB, 4, 13)
         with self.assertRaises(GovernmentError):
@@ -357,6 +497,60 @@ class BuybackTests(_SharesTestCase):
         await self.tx(list_shares, GUILD, BOB, 2, 13)
         await self.tx(buy_back_shares, GUILD, MAYOR_ID, 2, 13)
         await self.tx(open_share_sale, GUILD, MAYOR_ID, 2, 13)
+
+
+class EarnedDividendTests(_SharesTestCase):
+    """Revenue already set aside belongs to whoever held the shares when it
+    came in, whatever is traded before the hourly payout."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        await self.grant(ALICE, 10)
+
+    async def earn(self):
+        """100 for Alice's ten shares: 0.10 DC."""
+        await self.tx(collect_revenue, GUILD, 1_000.0)
+
+    async def test_new_shares_take_nothing_from_old_holders(self):
+        await self.tx(open_share_sale, GUILD, MAYOR_ID, 10, 1)
+        await self.earn()
+        await self.tx(buy_shares, GUILD, BOB, 10)
+        await self.tx(pay_dividends, GUILD)
+        self.assertEqual(await self.dc(ALICE), STARTING_DC + 10)
+        self.assertEqual(await self.dc(BOB), STARTING_DC - 10, "the price of ten shares, and no dividend")
+
+    async def test_a_listing_that_sells_keeps_what_it_earned(self):
+        await self.tx(list_shares, GUILD, ALICE, 10, 5)
+        await self.earn()
+        await self.tx(buy_shares, GUILD, BOB, 10)
+        await self.tx(pay_dividends, GUILD)
+        self.assertEqual(await self.dc(ALICE), STARTING_DC + 50 + 10)
+        self.assertEqual(await self.dc(BOB), STARTING_DC - 50)
+
+    async def test_selling_into_a_bid_keeps_what_was_earned(self):
+        await self.tx(order_shares, GUILD, BOB, 10, 5)
+        await self.earn()
+        await self.tx(sell_shares, GUILD, ALICE, 10)
+        await self.tx(pay_dividends, GUILD)
+        self.assertEqual(await self.dc(ALICE), STARTING_DC + 50 + 10)
+        self.assertEqual(await self.dc(BOB), STARTING_DC - 50)
+
+    async def test_a_buyback_of_every_share_pays_what_they_earned(self):
+        await self.set(treasury=1_000.0)
+        await self.tx(list_shares, GUILD, ALICE, 10, 1)
+        await self.earn()
+        await self.tx(buy_back_shares, GUILD, MAYOR_ID, 10, 1)
+        self.assertEqual(await self.dc(ALICE), STARTING_DC + 10 + 10)
+        cfg = await self.cfg()
+        self.assertEqual(cfg["dividend_pool"], 0)
+        self.assertAlmostEqual(cfg["treasury"], 1_000 + 900 - 100, msg="the shareholders' 100 is not the government's")
+
+    async def test_a_refused_trade_pays_nothing_out(self):
+        await self.earn()
+        with self.assertRaises(ShareError):
+            await self.tx(buy_shares, GUILD, BOB, 1)
+        self.assertEqual(await self.dc(ALICE), STARTING_DC)
+        self.assertAlmostEqual((await self.cfg())["dividend_pool"], 100)
 
 
 class DividendTests(_SharesTestCase):
@@ -538,6 +732,63 @@ class CogTests(_SharesTestCase):
         i = FakeInteraction(ALICE)
         await SharesCog.shares_holdings.callback(self.cog, i)
         self.assertEqual(i.embed.title, "3 shares in 1 server")
+
+    async def test_the_status_page_shows_a_paused_sale_and_how_many_are_on_offer(self):
+        await self.tx(open_share_sale, GUILD, MAYOR_ID, 5, 10)
+        await self.week_of_revenue(1000.0)
+        await self.grant(BOB, 1)
+        await self.tx(list_shares, GUILD, BOB, 1, 20)
+        i = FakeInteraction(ALICE)
+        await SharesCog.shares_status.callback(self.cog, i)
+        self.assertIn("Government sale paused", i.embed.description)
+        self.assertIn("under the price floor", i.embed.description)
+        best = next(field.value for field in i.embed.fields if field.name == "Best price")
+        ask, bid = best.splitlines()
+        self.assertTrue(ask.endswith("0.20 · 1 share"), ask)
+        self.assertEqual(bid, "Bid —")
+
+    async def test_the_price_limits_travel_through_the_commands(self):
+        await self.grant(BOB, 5)
+        await self.tx(list_shares, GUILD, BOB, 1, 1)
+        await self.tx(list_shares, GUILD, BOB, 4, 2_000)
+        i = FakeInteraction(ALICE)
+        await SharesCog.shares_buy.callback(self.cog, i, 5)
+        self.assertIn("80.01", i.refusal)
+        i = FakeInteraction(ALICE)
+        await SharesCog.shares_buy.callback(self.cog, i, 5, 0.0)
+        self.assertIn("lowest price", i.refusal)
+        i = FakeInteraction(ALICE)
+        await SharesCog.shares_buy.callback(self.cog, i, 5, 20.0)
+        self.assertIsNone(i.refusal)
+        self.assertIn("80.01", i.text())
+
+        await self.tx(order_shares, GUILD, BOB, 1, 300)
+        await self.tx(order_shares, GUILD, CARA, 1, 100)
+        i = FakeInteraction(ALICE)
+        await SharesCog.shares_sell.callback(self.cog, i, 2)
+        self.assertIn("`min_price:1.00`", i.refusal)
+        i = FakeInteraction(ALICE)
+        await SharesCog.shares_sell.callback(self.cog, i, 2, 1.0)
+        self.assertIsNone(i.refusal)
+        self.assertEqual(await held_shares(self.db, GUILD, ALICE), 3)
+
+    async def test_a_mayor_who_has_lost_sells_nothing_more(self):
+        """A finished vote is counted before the sale is shown or bought from,
+        rather than up to an hour later."""
+        for command, args in ((SharesCog.shares_buy, (1,)), (SharesCog.shares_status, ())):
+            with self.subTest(command=command.name):
+                await self.set(mayor_id=MAYOR_ID)
+                await self.tx(open_share_sale, GUILD, MAYOR_ID, 5, 10)
+                await self.db.execute(
+                    "INSERT INTO government_votes (guild_id, voting_day, office, voter_id, candidate_id) "
+                    "VALUES (?, ?, 'mayor', ?, ?)",
+                    (GUILD, due_voting_day(), BOB, CARA),
+                )
+                i = FakeInteraction(ALICE)
+                await command.callback(self.cog, i, *args)
+                self.assertIn("No shares are for sale here" if args else "No government sale", i.refusal or i.text())
+                cfg = await self.cfg()
+                self.assertEqual((cfg["mayor_id"], cfg["share_sale_quantity"]), (CARA, 0))
 
     async def test_the_treasurer_and_mayor_commands(self):
         i = FakeInteraction(TREASURER_ID)

@@ -332,10 +332,11 @@ class MiningCog(commands.Cog):
             if row["guild_id"] in present_ids:
                 continue
             retracted = await self._retract_guild_drills(row["guild_id"])
+            withdrawn = await self._withdraw_guild_market(row["guild_id"])
             await self._set_guild_presence(row["guild_id"], False)
             log.info(
-                "Guild %s was left while offline - retracted %d drill(s).",
-                row["guild_id"], retracted,
+                "Guild %s was left while offline - retracted %d drill(s), withdrew %d market row(s).",
+                row["guild_id"], retracted, withdrawn,
             )
 
     async def _grant_fallback_drill(self, user_id: int) -> int | None:

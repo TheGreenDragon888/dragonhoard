@@ -18,6 +18,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import config
 from database.db import Database
@@ -1503,22 +1504,23 @@ class SharesMigrationTests(unittest.IsolatedAsyncioTestCase):
 class QueueMultiplierMigrationTests(unittest.IsolatedAsyncioTestCase):
     """1.5.2 replaced <machine>_max_queue, a cap an admin set with /setup
     max_queue, with the Mayor's multiplier on the machine's default. Opening a
-    1.5.1 database turns each cap into the nearest multiplier and drops the old
-    columns; the old shape is made the way DragonCoinMigrationTests makes its
-    own.
+    1.5.1 database turns each cap into the nearest multiplier, once, and leaves
+    the old columns for 1.5.1 to read if 1.5.2 is rolled back; the old shape is
+    made the way DragonCoinMigrationTests makes its own.
     """
 
     OLD_DEFAULTS = {"furnace": 25, "blast_furnace": 5, "factory": 5, "press": 1, "scrapper": 5}
 
-    async def asyncSetUp(self):
-        self._dir = tempfile.TemporaryDirectory()
-        self.path = str(Path(self._dir.name) / "old.db")
+    OLD_CAPS = {"furnace": 50, "blast_furnace": 18, "factory": 15, "press": 50, "scrapper": 2}
 
-        db = Database(self.path)
+    async def build_old(self, name):
+        """A 1.5.1 database, not yet opened by this version."""
+        path = str(Path(self._dir.name) / name)
+        db = Database(path)
         await db.init_schema()
         db.close()
 
-        conn = sqlite3.connect(self.path)
+        conn = sqlite3.connect(path)
         for machine, default in self.OLD_DEFAULTS.items():
             conn.execute(f"ALTER TABLE server_config DROP COLUMN {machine}_queue_multiplier")
             conn.execute(f"ALTER TABLE server_config DROP COLUMN {machine}_queue_changed")
@@ -1531,12 +1533,16 @@ class QueueMultiplierMigrationTests(unittest.IsolatedAsyncioTestCase):
         conn.execute("INSERT INTO server_config (guild_id, furnace_level) VALUES (?, 3)", (GUILD,))
         conn.execute(
             "INSERT INTO server_config (guild_id, furnace_max_queue, blast_furnace_max_queue, "
-            "factory_max_queue, press_max_queue, scrapper_max_queue) VALUES (?, 50, 18, 15, 50, 2)",
-            (GUILD + 1,),
+            "factory_max_queue, press_max_queue, scrapper_max_queue) VALUES (?, ?, ?, ?, ?, ?)",
+            (GUILD + 1, *self.OLD_CAPS.values()),
         )
         conn.commit()
         conn.close()
+        return path
 
+    async def asyncSetUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.path = await self.build_old("old.db")
         self.db = Database(self.path)
         await self.db.init_schema()
 
@@ -1559,9 +1565,31 @@ class QueueMultiplierMigrationTests(unittest.IsolatedAsyncioTestCase):
             {"furnace": 2, "blast_furnace": 4, "factory": 4, "press": 16, "scrapper": 1},
         )
 
-    async def test_the_old_columns_are_gone(self):
-        columns = {row[1] for row in await self.db.fetchall("PRAGMA table_info(server_config)")}
-        self.assertEqual({c for c in columns if c.endswith("_max_queue")}, set())
+    async def test_the_old_caps_are_left_for_a_rollback(self):
+        for guild_id, caps in ((GUILD, self.OLD_DEFAULTS), (GUILD + 1, self.OLD_CAPS)):
+            row = await self.db.fetchone("SELECT * FROM server_config WHERE guild_id = ?", (guild_id,))
+            self.assertEqual({machine: row[f"{machine}_max_queue"] for machine in caps}, caps)
+
+    async def test_a_restart_does_not_undo_what_the_mayor_set(self):
+        await self.db.execute(
+            "UPDATE server_config SET furnace_queue_multiplier = 8 WHERE guild_id = ?", (GUILD + 1,)
+        )
+        self.db.close()
+        self.db = Database(self.path)
+        await self.db.init_schema()
+        self.assertEqual((await self.multipliers(GUILD + 1))["furnace"], 8)
+
+    async def test_an_interrupted_conversion_is_done_again(self):
+        path = await self.build_old("interrupted.db")
+        db = Database(path)
+        with mock.patch("data.materials.nearest_queue_multiplier", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                await db.init_schema()
+        db.close()
+        self.db.close()
+        self.db = Database(path)
+        await self.db.init_schema()
+        self.assertEqual((await self.multipliers(GUILD + 1))["furnace"], 2)
 
     async def test_the_mayor_can_change_every_limit_at_once(self):
         row = await self.db.fetchone("SELECT * FROM server_config WHERE guild_id = ?", (GUILD + 1,))

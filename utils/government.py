@@ -167,9 +167,10 @@ BOND_DENOMINATIONS_CENTS = (
 # game days - "a server can repay everything it owes within a week".
 DEBT_CAP_DAYS = 7
 
-# How long a day's revenue total is kept. Only the last DEBT_CAP_DAYS are ever
-# read; the rest is margin.
-REVENUE_HISTORY_DAYS = 30
+# How long a day's revenue total is kept. The debt cap reads the last
+# DEBT_CAP_DAYS and a share buyback the last 13 weeks (utils/shares.py:
+# buyback_limit_cents); the rest is margin.
+REVENUE_HISTORY_DAYS = 100
 
 # Voting happens on this weekday (Monday is 0), all day on the game clock, and
 # is counted at the midnight that ends it.

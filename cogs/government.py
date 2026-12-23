@@ -81,6 +81,7 @@ from utils.formatting import (
     format_relative_timestamp,
     plural,
 )
+from utils.guild_helpers import count_if_due
 from utils.receipts import build_action_receipt, currency_line
 from utils.government import (
     BOND_DENOMINATIONS_CENTS,
@@ -105,7 +106,6 @@ from utils.government import (
     buy_bond,
     buy_enhancement,
     cast_vote,
-    count_election,
     frozen_holders,
     fund_machine,
     format_percent,
@@ -425,38 +425,6 @@ class GovernmentCog(commands.Cog):
     mayor_group = app_commands.Group(name="mayor", description="The Mayor's projects (Mayor only)")
     bonds_group = app_commands.Group(name="bonds", description="Lend this server currency and be repaid out of its revenue")
 
-    # -----------------------------------------------------------------------
-    # Membership, and the lazy count
-    # -----------------------------------------------------------------------
-
-    def _membership_check(self, guild: discord.Guild | None):
-        """An is_member callable for count_election, or None when the guild
-        isn't reachable. The member cache is off (bot.py), so this asks the
-        gateway. An error other than "not a member" counts as present: a
-        Discord hiccup must not cost somebody an office they won."""
-        if guild is None:
-            return None
-
-        async def is_member(user_id: int) -> bool:
-            try:
-                await guild.fetch_member(user_id)
-                return True
-            except discord.NotFound:
-                return False
-            except discord.HTTPException:
-                return True
-
-        return is_member
-
-    async def _count_if_due(self, guild: discord.Guild | None, guild_id: int):
-        try:
-            await count_election(self.db, guild_id, is_member=self._membership_check(guild))
-        except Exception:
-            # A failed count is retried by the next command or the next loop
-            # tick; it is not worth failing the command that happened to
-            # trigger it.
-            log.exception("Counting the election in guild %s failed.", guild_id)
-
     async def _refuse(self, interaction: discord.Interaction, message: str):
         await interaction.response.send_message(message, ephemeral=True)
 
@@ -472,7 +440,7 @@ class GovernmentCog(commands.Cog):
 
     async def _vote(self, interaction: discord.Interaction, office: str, member: discord.Member):
         await ensure_server_row(self.db, interaction.guild_id)
-        await self._count_if_due(interaction.guild, interaction.guild_id)
+        await count_if_due(self.db, interaction.guild, interaction.guild_id)
         try:
             async with self.db.transaction() as tx:
                 await cast_vote(
@@ -513,7 +481,7 @@ class GovernmentCog(commands.Cog):
         self, interaction: discord.Interaction, page: app_commands.Choice[str] | None = None,
     ):
         await ensure_server_row(self.db, interaction.guild_id)
-        await self._count_if_due(interaction.guild, interaction.guild_id)
+        await count_if_due(self.db, interaction.guild, interaction.guild_id)
         key = page.value if page else DEFAULT_STATUS_PAGE
         view = GovernmentStatusView(self.db, key, interaction.user.id)
         embed = await build_status_page(self.db, interaction.guild, interaction.guild_id, key)
@@ -526,7 +494,7 @@ class GovernmentCog(commands.Cog):
 
     async def _treasurer_action(self, interaction: discord.Interaction, action, title: str, summary: str):
         await ensure_server_row(self.db, interaction.guild_id)
-        await self._count_if_due(interaction.guild, interaction.guild_id)
+        await count_if_due(self.db, interaction.guild, interaction.guild_id)
         try:
             async with self.db.transaction() as tx:
                 await action(tx)
@@ -612,7 +580,7 @@ class GovernmentCog(commands.Cog):
         is shown with what the treasury holds afterwards, read in the same
         transaction."""
         await ensure_server_row(self.db, interaction.guild_id)
-        await self._count_if_due(interaction.guild, interaction.guild_id)
+        await count_if_due(self.db, interaction.guild, interaction.guild_id)
         emoji = await self._currency_emoji(interaction.guild_id)
         try:
             async with self.db.transaction() as tx:
@@ -806,7 +774,7 @@ class GovernmentCog(commands.Cog):
     @app_commands.choices(denomination=DENOMINATION_CHOICES)
     async def bonds_buy(self, interaction: discord.Interaction, denomination: app_commands.Choice[int]):
         await ensure_server_row(self.db, interaction.guild_id)
-        await self._count_if_due(interaction.guild, interaction.guild_id)
+        await count_if_due(self.db, interaction.guild, interaction.guild_id)
         emoji = await self._currency_emoji(interaction.guild_id)
         try:
             async with self.db.transaction() as tx:
@@ -914,7 +882,7 @@ class GovernmentCog(commands.Cog):
                 await self._guarded("announcing the vote", row["guild_id"], self._announce, row["guild_id"])
 
         for guild_id in await guilds_with_due_votes(self.db):
-            await self._count_if_due(self.bot.get_guild(guild_id), guild_id)
+            await count_if_due(self.db, self.bot.get_guild(guild_id), guild_id)
 
         for guild_id in await guilds_with_repayments(self.db):
             await self._guarded("paying bondholders", guild_id, self._pay, guild_id)

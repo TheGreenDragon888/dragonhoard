@@ -22,7 +22,8 @@ Mayor also control, have their own doc: docs/shares.md.
   an office.
 - **Voting is Thursdays only**, midnight to midnight on the job board's
   America/Phoenix clock, announced by a server notice when it opens. The count
-  runs at the midnight that ends it: lazily from any government command, and
+  runs at the midnight that ends it: lazily from any government command and
+  from `/shares buy` and `/shares status`, whose sale ends with its Mayor, and
   from the hourly loop.
 - **Who votes:** any member of the server (1.5). From 1.4 until then a voter
   needed a drill that had been placed in the server for 7 days when voting

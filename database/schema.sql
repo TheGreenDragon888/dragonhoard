@@ -120,8 +120,10 @@ CREATE TABLE IF NOT EXISTS server_config (
     scrapper_fee_changed         TEXT,
     -- The Mayor's queue limits (1.5.2). A machine's per-user queue cap is its
     -- default times its multiplier, one of data/materials.py:
-    -- QUEUE_MULTIPLIERS, stored and stamped the way the fees above are. 1.5.2
-    -- dropped <machine>_max_queue, the cap an admin used to set directly.
+    -- QUEUE_MULTIPLIERS, stored and stamped the way the fees above are. A
+    -- database from before 1.5.2 also keeps <machine>_max_queue, the cap an
+    -- admin used to set directly, unread (database/db.py:
+    -- _migrate_max_queues_to_multipliers).
     furnace_queue_multiplier       INTEGER NOT NULL DEFAULT 1,
     blast_furnace_queue_multiplier INTEGER NOT NULL DEFAULT 1,
     factory_queue_multiplier       INTEGER NOT NULL DEFAULT 1,
@@ -860,8 +862,8 @@ CREATE INDEX IF NOT EXISTS idx_government_bonds_owed
 
 -- Revenue (Fee Share and Market Tax) collected per server per game day. What
 -- the bond debt cap is measured against: debt may not exceed the previous 7
--- days' revenue. Pruned past
--- utils/government.py: REVENUE_HISTORY_DAYS.
+-- days' revenue. The share price floor and the buyback limit read it too
+-- (utils/shares.py). Pruned past utils/government.py: REVENUE_HISTORY_DAYS.
 CREATE TABLE IF NOT EXISTS government_tax_daily (
     guild_id  INTEGER NOT NULL,
     day       TEXT NOT NULL,         -- game date

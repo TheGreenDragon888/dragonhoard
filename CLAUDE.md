@@ -139,7 +139,8 @@ machine should follow this pattern: the blast furnace (1.3) needed nothing
 from this module but its entry in that tuple and its default fee (now
 `MACHINE_DEFAULT_FEES`). There is no per-server fee column any more: a fee is
 `machine_fee(machine, multiplier)`, the config.py default times the elected
-Treasurer's multiplier. Nor a per-server queue cap (1.5.2): its base is
+Treasurer's multiplier. Nor a per-server queue cap (1.5.2; an older database
+keeps its `<machine>_max_queue` columns, unread, for a rollback): its base is
 `machine_queue_base(machine, multiplier)`, `MACHINE_DEFAULT_QUEUES` times the
 elected Mayor's multiplier (`/mayor queue`).
 
@@ -173,8 +174,9 @@ same function for the same reason.
 **`utils/government.py` + `cogs/government.py`**: the server government (1.4),
 an elected Mayor and Treasurer. Admins have no say in it - that is why
 `/setup fee` and `/setup max_queue` are gone. Voting is Thursdays on the job board's America/Phoenix
-clock, counted at the midnight that ends it, both lazily by any government
-command and by an hourly loop that also pays bondholders. The rule the module
+clock, counted at the midnight that ends it, both lazily (`count_if_due`,
+utils/guild_helpers.py) by any command that depends on who holds office and by an
+hourly loop that also pays bondholders. The rule the module
 keeps: **currency leaves the government only as a burn or a bond repayment**
 (and, since 1.5.2, as a dividend or share buyback, both burns into DragonCoin).
 Its revenue (the Fee Share, the Market Tax and the Exchange Tax) is held, not burned, in
@@ -245,7 +247,11 @@ DragonCoin). `collect_revenue` takes the shareholders' slice off the top into
 `dividend_pool`, and `government_tax_daily` records `amount` (what the
 government kept, which the debt cap reads) apart from `dividends`. The hourly
 payout accrues exactly per holder and converts each whole hundredth of a
-DragonCoin, burning the currency. A listing reserves shares in place
+DragonCoin, burning the currency. It splits by who holds shares at that moment,
+so anything that moves or retires a share calls `pay_dividends` first, in the
+same transaction. `government_sale` is the only read of the Mayor's sale: it
+enforces the ceiling and the price floor as they stand now. A buyback is held to
+`buyback_limit_cents`, which can be lower than the floor. A listing reserves shares in place
 (`available_shares` is the one place that is subtracted); an order escrows
 DragonCoin. Trading commands act only on the server they are run in - that is
 the owner's membership rule. The Treasurer's ceiling and the Mayor's sale and

@@ -45,7 +45,9 @@ more risk and more upside: a bond repays a fixed amount, a share a fixed slice.
   That makes them one thing to trade - `/shares buy 3`, not a choice between
   issues - and means a new sale never dilutes an old holder: it adds slices, it
   does not shrink them. The slice per share is fixed, so "terms fixed at sale"
-  (the rule bonds keep) holds without any per-issue record.
+  (the rule bonds keep) holds without any per-issue record. That covers revenue
+  already set aside too: every trade and buyback pays the pool out before a
+  share moves (section 5).
 - **Shares pay forever** - the owner's choice. The only way a server gets its
   revenue back is a **buyback** (section 4).
 - **The count that exists is never stored**: it is summed from
@@ -61,8 +63,11 @@ more risk and more upside: a bond repays a fixed amount, a share a fixed slice.
   controls.
 - **The Mayor sells** (`/mayor shares <quantity> <price>`): new shares, within
   the room under the ceiling, at a DragonCoin price per share. 0 withdraws the
-  sale. The room is checked when the sale opens and enforced at every purchase
-  (`government_sale`), since the Treasurer may lower the ceiling in between.
+  sale. The room and the price floor (section 4) are checked when the sale opens
+  and enforced at every purchase (`government_sale`), since the Treasurer may
+  lower the ceiling in between and the floor rises with revenue. A sale priced
+  under the floor is **paused**: it sells nothing until the Mayor reopens it at a
+  higher price or the floor falls back, and `/shares status` says so.
   **A sale is the Mayor's**: it ends when the Mayor changes, with the bond sale,
   through `end_mayor_sales` - the one place both are withdrawn.
 - **The Mayor buys back** (`/mayor buyback <quantity> <max_price>`): listed
@@ -86,14 +91,29 @@ would have been one nobody wanted. The cost of the shorter floor is a weaker
 guard - an insider who buys at the floor breaks even in three months rather
 than twelve, then earns forever - and cheaper buybacks (below).
 
-**A buyback may not pay more than the same figure.** Without it the Mayor could
-list their own shares at a fantastic price and buy them with the treasury.
-With it, the most a buyback ever pays is roughly what the share would have
-cost the server in dividends over three months anyway.
+**A buyback may not pay more than the floor either.** Without a limit the Mayor
+could list their own shares at a fantastic price and buy them with the treasury.
+And if a buyback could pay more than a sale's minimum, an insider could buy
+shares from the government at the floor and sell them straight back above it,
+taking the difference out of the treasury. That is also why a sale left open
+from a quieter week pauses rather than selling at its old price: the buyback
+would be paid at the new floor.
 
-The two have to be the same figure. If a buyback could pay more than a sale's
-minimum, an insider could buy shares from the government at the floor and sell
-them straight back above it, taking the difference out of the treasury.
+**Nor more than a share earned in the last 13 weeks** (`buyback_limit_cents`):
+the limit is the floor, or the same figure at the average week of the last
+`SHARE_FLOOR_WEEKS` if that is lower. The floor alone multiplies one week by 13,
+so a tax holders paid themselves raised what each share fetched by 13% of it, and
+eight shares bought back returned 104% of the tax. Averaged over the same 13
+weeks it raises each share by 1% of the tax, which is one more dividend on it:
+with the dividend itself, all 40 shares there can be return 80%, before rounding
+up to the hundredth. The average over the 30 days of revenue that used to be kept
+was considered and is too weak: it returns 1% x (91/30 + 1) of the tax a share,
+which passes 100% at 25 shares. The owner chose 13 weeks on 2026-12-23.
+
+`REVENUE_HISTORY_DAYS` (utils/government.py) is long enough to cover those weeks.
+It was 30 until 1.5.2, so a server's buybacks start low, as if the days before
+its records had earned nothing, and reach their full limit once 13 weeks are
+recorded.
 
 The floor reads *all* revenue, shareholders' slice included
 (`government_tax_daily.amount + dividends`). The other defences: both officers
@@ -117,7 +137,10 @@ election is the remedy for a government that sells cheaply.
 - **The hourly payout** (`pay_dividends`, from `cogs/shares.py`'s loop) shares
   the pool out in proportion to shares held, into each holder's `accrued`, and
   turns every whole hundredth of a DragonCoin accrued into DragonCoin: the
-  currency is burned and the DragonCoin minted, as `/exchange` does. Accrued
+  currency is burned and the DragonCoin minted, as `/exchange` does. The split is
+  by who holds shares at that moment, so `buy_shares`, `sell_shares` and
+  `buy_back_shares` run it first: otherwise whoever bought just before the hour
+  took what the last holder had earned. Accrued
   **exactly**, as a REAL, rather than split in whole cents by `apportion()`: a
   pool of a cent or two an hour split by largest remainder gives the odd cent to
   the largest holder every time, so a small holder would never be paid at all.
@@ -158,7 +181,14 @@ dividend or a buyback.
   subtracted. **An order escrows its DragonCoin**, as a market order escrows
   currency. Buying routes across players' listings and the government's sale,
   cheapest first, players first at one price. Removing the bot from a server
-  withdraws its books (bids' DragonCoin back) and leaves the shares alone.
+  withdraws its books (bids' DragonCoin back) and leaves the shares alone, at the
+  next start if it was offline at the time.
+- **A trade never runs on into a price the player hasn't agreed to.** `/shares
+  status` shows the best ask and bid with how many shares are at each. A
+  `/shares buy` or `/shares sell` that would fill at more than one price is
+  refused with its total and the `max_price` or `min_price` that accepts it - the
+  owner's choice over an optional limit alone, which protects only somebody who
+  already knows they need it. A trade at one price goes straight through.
 
 ## 7. Scale
 

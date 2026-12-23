@@ -13,10 +13,18 @@ its constructor, which would start the harvest loop.
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from cogs.mining import MiningCog
 from database.db import Database
-from utils.db_helpers import ensure_server_row
+from utils.db_helpers import (
+    adjust_currency_balance,
+    ensure_server_row,
+    ensure_user_row,
+    get_currency_balance,
+)
+from utils.exchange import get_dragoncoin_cents
+from utils.market_book import ENTRY_LIFETIME_MODIFIER
 
 OWNER = 4242
 OTHER_OWNER = 9999
@@ -134,6 +142,41 @@ class GuildRemovalTests(GuildTestCase):
         await self.cog._retract_guild_drills(LEFT)
         self.assertEqual(await self.cog._retract_guild_drills(LEFT), 0)
         self.assertEqual(await self.total_materials(OWNER), 75)
+
+
+class LeftWhileOfflineTests(GuildTestCase):
+    """on_guild_remove never fires for a removal the bot was offline for, so
+    on_ready does the same clearing up."""
+
+    async def bid(self, guild_id):
+        """A bid for shares and a market order, their payment already held."""
+        await self.db.execute(
+            "INSERT INTO share_orders (guild_id, buyer_id, quantity, price_cents, expires_at) "
+            "VALUES (?, ?, 5, 1000, datetime('now', ?))",
+            (guild_id, OWNER, ENTRY_LIFETIME_MODIFIER),
+        )
+        await self.db.execute(
+            "INSERT INTO market_orders (guild_id, buyer_id, material_id, quantity, price_units, expires_at) "
+            "VALUES (?, ?, 'wiring', 10, 10000, datetime('now', ?))",
+            (guild_id, OWNER, ENTRY_LIFETIME_MODIFIER),
+        )
+
+    async def test_bids_come_back_from_the_server_that_was_left_and_no_other(self):
+        await ensure_user_row(self.db, OWNER)
+        for guild_id in (LEFT, KEPT):
+            await adjust_currency_balance(self.db, guild_id, OWNER, 1.0)
+            await self.bid(guild_id)
+        self.cog.bot = SimpleNamespace(guilds=[SimpleNamespace(id=KEPT)])
+
+        for _ in range(2):  # on_ready fires again on every reconnect
+            await self.cog.on_ready()
+
+        self.assertEqual(await get_dragoncoin_cents(self.db, OWNER), 5_000)
+        self.assertAlmostEqual(await get_currency_balance(self.db, LEFT, OWNER), 11.0)
+        self.assertAlmostEqual(await get_currency_balance(self.db, KEPT, OWNER), 1.0)
+        for table in ("share_orders", "market_orders"):
+            left = await self.db.fetchall(f"SELECT guild_id FROM {table}")
+            self.assertEqual([row["guild_id"] for row in left], [KEPT], table)
 
 
 class GuildPresenceTests(GuildTestCase):

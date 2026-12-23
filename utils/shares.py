@@ -29,7 +29,9 @@ THE MONEY RULES:
   pay_dividends shares the pool out hourly in proportion to shares held, into
   each holder's `accrued`, and converts every whole hundredth of a DragonCoin
   accrued into DragonCoin: the currency is burned, the DragonCoin minted, as
-  /exchange does. Accrued exactly, as a REAL, rather than split in whole cents
+  /exchange does. Every trade and buyback pays the pool out before a share
+  moves, so it goes to whoever held the shares when it came in, not to whoever
+  holds them on the hour. Accrued exactly, as a REAL, rather than split in whole cents
   by apportion(): a pool of a cent or two an hour split by largest remainder
   would give the odd cent to the biggest holder every time and a small
   holder nothing, ever. The pool and every holder's accrual are this server's
@@ -46,8 +48,10 @@ THE MONEY RULES:
 
 THE GUARD: a Mayor could sell the server's revenue to their own alt for next to
 nothing. So a sale may not ask less than price_floor_cents - three months of
-the dividend a share would have earned at the last week's revenue - and a buyback
-may not pay more than that same figure. Both officers have a hand in any
+the dividend a share would have earned at the last week's revenue - and stops
+selling while the floor is above its price (government_sale). A buyback may not
+pay more than that floor, nor more than a share really earned in the last three
+months (buyback_limit_cents). Both officers have a hand in any
 sale (the Treasurer sets the ceiling, the Mayor sells under it), and
 MAX_SHARES caps what can ever be promised.
 
@@ -130,12 +134,15 @@ def currency_for(cents: int) -> float:
 # Reading the state
 # ---------------------------------------------------------------------------
 
-async def trailing_revenue(db: _Executor, guild_id: int, now: datetime | None = None) -> float:
-    """All of the revenue this server collected over the last
-    SHARE_FLOOR_WINDOW_DAYS complete game days, shareholders' slice included.
-    Today is left out, as utils/government.py: revenue_collected leaves it out."""
+async def trailing_revenue(
+    db: _Executor, guild_id: int, now: datetime | None = None, days: int = SHARE_FLOOR_WINDOW_DAYS,
+) -> float:
+    """All of the revenue this server collected over the last `days` complete
+    game days, shareholders' slice included. Today is left out, as
+    utils/government.py: revenue_collected leaves it out. Days older than
+    REVENUE_HISTORY_DAYS (utils/government.py) are no longer there to count."""
     today = game_now(now).date()
-    first = (today - timedelta(days=SHARE_FLOOR_WINDOW_DAYS)).isoformat()
+    first = (today - timedelta(days=days)).isoformat()
     row = await db.fetchone(
         "SELECT COALESCE(SUM(amount + dividends), 0) AS total FROM government_tax_daily "
         "WHERE guild_id = ? AND day >= ? AND day < ?",
@@ -145,10 +152,9 @@ async def trailing_revenue(db: _Executor, guild_id: int, now: datetime | None = 
 
 
 def price_floor_cents(week_revenue: float) -> int:
-    """The least a share may sell for and the most a buyback may pay: what one
-    share would earn in SHARE_FLOOR_WEEKS at `week_revenue` a week, rounded up
-    to the next hundredth of a DragonCoin, and never under one. Integer
-    throughout: revenue in cents times the weeks times the share's basis
+    """The least the government may sell a share for: what one share would earn
+    in SHARE_FLOOR_WEEKS at `week_revenue` a week, rounded up to the next
+    hundredth of a DragonCoin, and never under one. Integer throughout: revenue in cents times the weeks times the share's basis
     points, over basis points times the cents in a hundredth of a DragonCoin."""
     revenue_cents = int(week_revenue * 100 + _EPSILON)
     numerator = revenue_cents * SHARE_FLOOR_WEEKS * round(SHARE_REVENUE_PERCENT * 100)
@@ -158,6 +164,21 @@ def price_floor_cents(week_revenue: float) -> int:
 
 async def share_price_floor(db: _Executor, guild_id: int, now: datetime | None = None) -> int:
     return price_floor_cents(await trailing_revenue(db, guild_id, now))
+
+
+async def buyback_limit_cents(db: _Executor, guild_id: int, now: datetime | None = None) -> int:
+    """The most a buyback may pay for one share: the price floor, or the same
+    figure at the average week of the last SHARE_FLOOR_WEEKS if that is lower.
+
+    Never above the floor, so nobody can buy from the government and sell
+    straight back at a profit. The average is there because the floor alone
+    multiplies one week by SHARE_FLOOR_WEEKS, so holders could pay the server
+    tax and be bought out for more than they paid. Averaged over the same weeks
+    it is multiplied by, a tax they pay raises what each share fetches by one
+    dividend on it: less than the tax, even with MAX_SHARES of them
+    (docs/shares.md section 4)."""
+    earned = await trailing_revenue(db, guild_id, now, days=SHARE_FLOOR_WEEKS * 7)
+    return min(await share_price_floor(db, guild_id, now), price_floor_cents(earned / SHARE_FLOOR_WEEKS))
 
 
 async def available_shares(db: _Executor, guild_id: int, holder_id: int) -> int:
@@ -184,19 +205,31 @@ async def held_shares(db: _Executor, guild_id: int, holder_id: int) -> int:
     return row["shares"] if row else 0
 
 
-async def government_sale(db: _Executor, guild_id: int) -> tuple[int, int]:
-    """(quantity, price) of the Mayor's sale as it can actually fill right now:
-    never more than the room left under the ceiling, which the Treasurer may
-    have lowered since the sale opened."""
+class GovernmentSale(NamedTuple):
+    quantity: int      # what can be bought right now
+    price_cents: int
+    paused: bool       # open, but priced under the floor
+
+
+async def government_sale(db: _Executor, guild_id: int, now: datetime | None = None) -> GovernmentSale:
+    """The Mayor's sale as it can actually fill right now: never more than the
+    room left under the ceiling, which the Treasurer may have lowered since the
+    sale opened, and nothing while its price is under the floor, which rises
+    with revenue. A sale left open at an old floor could otherwise be bought
+    out and sold back to the government at the new one."""
     cfg = await db.fetchone(
         "SELECT share_ceiling, share_sale_quantity, share_sale_price_cents FROM server_config "
         "WHERE guild_id = ?",
         (guild_id,),
     )
     if cfg is None or cfg["share_sale_quantity"] <= 0:
-        return 0, 0
+        return GovernmentSale(0, 0, False)
+    price = cfg["share_sale_price_cents"]
     room = cfg["share_ceiling"] - await outstanding_shares(db, guild_id)
-    return max(0, min(cfg["share_sale_quantity"], room)), cfg["share_sale_price_cents"]
+    quantity = max(0, min(cfg["share_sale_quantity"], room))
+    if quantity and price < await share_price_floor(db, guild_id, now):
+        return GovernmentSale(0, price, True)
+    return GovernmentSale(quantity, price, False)
 
 
 class ShareStatus(NamedTuple):
@@ -204,10 +237,15 @@ class ShareStatus(NamedTuple):
     outstanding: int
     sale_quantity: int
     sale_price_cents: int
+    sale_paused: bool
     floor_cents: int
     week_revenue: float
+    # Each with how many shares are on offer or bid for at that price: a trade
+    # for more than that fills at worse ones.
     best_ask_cents: int | None
+    best_ask_quantity: int
     best_bid_cents: int | None
+    best_bid_quantity: int
     currency_name: str | None
     currency_emoji: str | None
 
@@ -217,26 +255,34 @@ async def share_status(db: _Executor, guild_id: int, now: datetime | None = None
         "SELECT share_ceiling, currency_name, currency_emoji FROM server_config WHERE guild_id = ?",
         (guild_id,),
     )
-    sale_quantity, sale_price = await government_sale(db, guild_id)
+    sale = await government_sale(db, guild_id, now)
     ask = await db.fetchone(
-        f"SELECT MIN(price_cents) AS p FROM share_listings WHERE guild_id = ? AND {LIVE_ENTRY_SQL}",
+        f"SELECT price_cents AS p, SUM(quantity) AS n FROM share_listings "
+        f"WHERE guild_id = ? AND {LIVE_ENTRY_SQL} GROUP BY price_cents ORDER BY price_cents ASC LIMIT 1",
         (guild_id,),
     )
     bid = await db.fetchone(
-        f"SELECT MAX(price_cents) AS p FROM share_orders WHERE guild_id = ? AND {LIVE_ENTRY_SQL}",
+        f"SELECT price_cents AS p, SUM(quantity) AS n FROM share_orders "
+        f"WHERE guild_id = ? AND {LIVE_ENTRY_SQL} GROUP BY price_cents ORDER BY price_cents DESC LIMIT 1",
         (guild_id,),
     )
-    asks = [p for p in (ask["p"], sale_price if sale_quantity else None) if p is not None]
+    asks = [(ask["p"], ask["n"])] if ask else []
+    if sale.quantity:
+        asks.append((sale.price_cents, sale.quantity))
+    best_ask = min((price for price, _ in asks), default=None)
     week = await trailing_revenue(db, guild_id, now)
     return ShareStatus(
         ceiling=cfg["share_ceiling"] if cfg else 0,
         outstanding=await outstanding_shares(db, guild_id),
-        sale_quantity=sale_quantity,
-        sale_price_cents=sale_price,
+        sale_quantity=sale.quantity,
+        sale_price_cents=sale.price_cents,
+        sale_paused=sale.paused,
         floor_cents=price_floor_cents(week),
         week_revenue=week,
-        best_ask_cents=min(asks) if asks else None,
-        best_bid_cents=bid["p"],
+        best_ask_cents=best_ask,
+        best_ask_quantity=sum(n for price, n in asks if price == best_ask),
+        best_bid_cents=bid["p"] if bid else None,
+        best_bid_quantity=bid["n"] if bid else 0,
         currency_name=cfg["currency_name"] if cfg else None,
         currency_emoji=cfg["currency_emoji"] if cfg else None,
     )
@@ -357,10 +403,14 @@ def fills_total_cents(fills: list[ShareFill]) -> int:
     return sum(fill.total_cents for fill in fills)
 
 
-async def plan_share_buy(db: _Executor, guild_id: int, buyer_id: int, quantity: int):
+async def plan_share_buy(
+    db: _Executor, guild_id: int, buyer_id: int, quantity: int,
+    max_price_cents: int | None = None, now: datetime | None = None,
+):
     """How to buy `quantity` shares, cheapest first across players' listings
     and the government's sale, as (fills, short). At one price players' listings
-    go first, oldest first. The buyer's own listings are skipped."""
+    go first, oldest first. The buyer's own listings are skipped, and so is
+    anything dearer than `max_price_cents`."""
     rows = await db.fetchall(
         f"SELECT listing_id, seller_id, quantity, price_cents FROM share_listings "
         f"WHERE guild_id = ? AND seller_id != ? AND {LIVE_ENTRY_SQL} "
@@ -371,9 +421,11 @@ async def plan_share_buy(db: _Executor, guild_id: int, buyer_id: int, quantity: 
         (row["price_cents"], 0, ShareFill(PLAYER, row["listing_id"], row["seller_id"], row["quantity"], row["price_cents"]))
         for row in rows
     ]
-    sale_quantity, sale_price = await government_sale(db, guild_id)
-    if sale_quantity:
-        sources.append((sale_price, 1, ShareFill(GOVERNMENT, None, None, sale_quantity, sale_price)))
+    sale = await government_sale(db, guild_id, now)
+    if sale.quantity:
+        sources.append((sale.price_cents, 1, ShareFill(GOVERNMENT, None, None, sale.quantity, sale.price_cents)))
+    if max_price_cents is not None:
+        sources = [source for source in sources if source[0] <= max_price_cents]
     # A stable sort, so listings at one price keep their oldest-first order.
     sources.sort(key=lambda source: (source[0], source[1]))
 
@@ -387,9 +439,12 @@ async def plan_share_buy(db: _Executor, guild_id: int, buyer_id: int, quantity: 
     return fills, remaining
 
 
-async def plan_share_sell(db: _Executor, guild_id: int, seller_id: int, quantity: int):
-    """How to sell `quantity` shares, dearest bid first, as (fills, short). The
-    government does not bid; its buybacks take listings."""
+async def plan_share_sell(
+    db: _Executor, guild_id: int, seller_id: int, quantity: int, min_price_cents: int | None = None,
+):
+    """How to sell `quantity` shares, dearest bid first, as (fills, short),
+    skipping bids under `min_price_cents`. The government does not bid; its
+    buybacks take listings."""
     rows = await db.fetchall(
         f"SELECT order_id, buyer_id, quantity, price_cents FROM share_orders "
         f"WHERE guild_id = ? AND buyer_id != ? AND {LIVE_ENTRY_SQL} "
@@ -398,7 +453,7 @@ async def plan_share_sell(db: _Executor, guild_id: int, seller_id: int, quantity
     )
     fills, remaining = [], quantity
     for row in rows:
-        if remaining <= 0:
+        if remaining <= 0 or (min_price_cents is not None and row["price_cents"] < min_price_cents):
             break
         take = min(remaining, row["quantity"])
         fills.append(ShareFill(PLAYER, row["order_id"], row["buyer_id"], take, row["price_cents"]))
@@ -413,19 +468,34 @@ class ShareTrade(NamedTuple):
     shares_after: int
 
 
-async def buy_shares(tx: _Executor, guild_id: int, buyer_id: int, quantity: int) -> ShareTrade:
-    """Buys `quantity` of this server's shares, all of them or none - a command
-    that quotes a price charges it or declines, as /market buy does."""
+async def buy_shares(
+    tx: _Executor, guild_id: int, buyer_id: int, quantity: int,
+    max_price_cents: int | None = None, now: datetime | None = None,
+) -> ShareTrade:
+    """Buys `quantity` of this server's shares, all of them or none, paying at
+    most `max_price_cents` each. Without a limit it buys only at one price: a
+    purchase that would run on into dearer listings is refused with what it
+    would cost, since /shares status shows only the best price. Dividends set
+    aside so far are paid out first, to those who held the shares until now."""
     if quantity <= 0:
         raise ValueError("buy at least one share")
     await ensure_server_row(tx, guild_id)
-    fills, short = await plan_share_buy(tx, guild_id, buyer_id, quantity)
+    await pay_dividends(tx, guild_id)
+    fills, short = await plan_share_buy(tx, guild_id, buyer_id, quantity, max_price_cents, now)
     if short:
         on_sale = quantity - short
+        within = "" if max_price_cents is None else f" at {format_dragoncoin(max_price_cents)} or less"
         raise ShareError(
-            f"Only {on_sale:,} shares are for sale here." if on_sale else "No shares are for sale here."
+            f"Only {on_sale:,} shares are for sale here{within}." if on_sale
+            else f"No shares are for sale here{within}."
         )
     total = fills_total_cents(fills)
+    dearest = fills[-1].price_cents
+    if max_price_cents is None and fills[0].price_cents != dearest:
+        raise ShareError(
+            f"{quantity:,} shares would cost {format_dragoncoin(total)}, at up to {format_dragoncoin(dearest)} "
+            f"each. To buy them, add `max_price:{dearest / 100:.2f}`."
+        )
     await _take_dragoncoin(tx, buyer_id, total)
 
     for fill in fills:
@@ -453,25 +523,37 @@ async def buy_shares(tx: _Executor, guild_id: int, buyer_id: int, quantity: int)
     )
 
 
-async def sell_shares(tx: _Executor, guild_id: int, seller_id: int, quantity: int) -> ShareTrade:
+async def sell_shares(
+    tx: _Executor, guild_id: int, seller_id: int, quantity: int, min_price_cents: int | None = None,
+) -> ShareTrade:
     """Sells `quantity` of the player's shares here into players' bids, all of
-    them or none. The bids' escrowed DragonCoin is the payment."""
+    them or none, for at least `min_price_cents` each. The bids' escrowed
+    DragonCoin is the payment. A sale across several prices needs that limit,
+    and dividends are paid out first, as for buy_shares."""
     if quantity <= 0:
         raise ValueError("sell at least one share")
     available = await available_shares(tx, guild_id, seller_id)
     if available < quantity:
         raise ShareError(_not_enough_shares(available))
-    fills, short = await plan_share_sell(tx, guild_id, seller_id, quantity)
+    await pay_dividends(tx, guild_id)
+    fills, short = await plan_share_sell(tx, guild_id, seller_id, quantity, min_price_cents)
     if short:
         bid_for = quantity - short
+        within = "" if min_price_cents is None else f" at {format_dragoncoin(min_price_cents)} or more"
         raise ShareError(
-            f"Only {bid_for:,} shares are bid for here." if bid_for
-            else "Nobody is bidding for shares here. `/shares list` offers yours."
+            f"Only {bid_for:,} shares are bid for here{within}." if bid_for
+            else f"Nobody is bidding for shares here{within}. `/shares list` offers yours."
+        )
+    total = fills_total_cents(fills)
+    lowest = fills[-1].price_cents
+    if min_price_cents is None and fills[0].price_cents != lowest:
+        raise ShareError(
+            f"{quantity:,} shares would bring {format_dragoncoin(total)}, at as little as "
+            f"{format_dragoncoin(lowest)} each. To sell them, add `min_price:{lowest / 100:.2f}`."
         )
     for fill in fills:
         await _consume(tx, "share_orders", "order_id", fill.row_id, fill.quantity)
         await _add_shares(tx, guild_id, fill.counterparty, fill.quantity)
-    total = fills_total_cents(fills)
     await _remove_shares(tx, guild_id, seller_id, quantity)
     await _pay_dragoncoin(tx, seller_id, total)
     return ShareTrade(
@@ -631,8 +713,9 @@ async def open_share_sale(
     now: datetime | None = None,
 ) -> None:
     """The Mayor's sale: `quantity` new shares at `price_cents` each, replacing
-    any sale open. 0 withdraws it. The ceiling is checked here so the Mayor
-    hears straight away, and again at every purchase (government_sale)."""
+    any sale open. 0 withdraws it. The ceiling and the price floor are checked
+    here so the Mayor hears straight away, and again at every purchase
+    (government_sale)."""
     await ensure_server_row(tx, guild_id)
     await require_office(tx, guild_id, actor_id, MAYOR)
     if quantity < 0:
@@ -671,15 +754,15 @@ async def buy_back_shares(
     now: datetime | None = None,
 ) -> Buyback:
     """The Mayor buys up to `quantity` listed shares, cheapest first, at no more
-    than `max_price_cents` each and never more than the price floor - the same
-    figure a sale may not go under - and retires them. Paid out of the treasury
-    through spend_treasury, which burns it; the sellers receive DragonCoin."""
+    than `max_price_cents` each and never more than buyback_limit_cents, and
+    retires them. Paid out of the treasury through spend_treasury, which burns
+    it; the sellers receive DragonCoin. Dividends are paid out first, as for
+    buy_shares."""
     await ensure_server_row(tx, guild_id)
     await require_office(tx, guild_id, actor_id, MAYOR)
     if quantity <= 0:
         raise GovernmentError("Buy back at least one share.")
-    floor = await share_price_floor(tx, guild_id, now)
-    limit = min(max_price_cents, floor)
+    limit = min(max_price_cents, await buyback_limit_cents(tx, guild_id, now))
     rows = await tx.fetchall(
         f"SELECT listing_id, seller_id, quantity, price_cents FROM share_listings "
         f"WHERE guild_id = ? AND price_cents <= ? AND {LIVE_ENTRY_SQL} "
@@ -697,6 +780,7 @@ async def buy_back_shares(
         capped = " (the most the government may pay)" if limit < max_price_cents else ""
         raise GovernmentError(f"No shares are listed at {format_dragoncoin(limit)}{capped} or less.")
 
+    await pay_dividends(tx, guild_id)
     cost = currency_for(fills_total_cents(fills))
     await spend_treasury(tx, guild_id, cost, slot_credit=0.0)
     for fill in fills:
@@ -721,6 +805,10 @@ async def pay_dividends(tx: _Executor, guild_id: int) -> dict[int, int]:
     """Shares the dividend pool out to this server's holders in proportion to
     their shares, then turns every whole hundredth of a DragonCoin each holder
     has accrued into DragonCoin. Returns holder_id -> hundredths paid.
+
+    Run hourly, and by every trade and buyback before it moves a share: the
+    split is by who holds shares now, so anything that changes that has to pay
+    out what is already owed first.
 
     Accrued exactly rather than split in whole cents (see the module
     docstring). If nobody holds a share any more - all bought back - what was

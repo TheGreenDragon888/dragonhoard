@@ -601,10 +601,12 @@ class Database(_Executor):
                     columns.discard(old)
                     columns.add(new)
 
+            # Adds the queue multipliers of a database that has caps to turn into
+            # them, so it runs before the plain adds below.
+            self._migrate_max_queues_to_multipliers(conn, config_columns)
             for column, definition in government_columns:
                 if column not in config_columns:
                     conn.execute(f"ALTER TABLE server_config ADD COLUMN {column} {definition}")
-            self._migrate_max_queues_to_multipliers(conn, config_columns)
 
             # The rate each bond was sold under, read by the Market Tax's floor
             # until that floor was removed after 1.4.2. A plain add with a
@@ -1324,23 +1326,30 @@ class Database(_Executor):
     def _migrate_max_queues_to_multipliers(cls, conn: sqlite3.Connection, config_columns: set[str]):
         """Turns each queue cap an admin set with /setup max_queue into the
         nearest of the Mayor's multipliers (data/materials.py:
-        nearest_queue_multiplier), then drops the column it was in, for the
-        reason the per-server fee columns were dropped: a column nothing reads
-        would only invite somebody to read it (1.5.2).
+        nearest_queue_multiplier). The old column stays, unread, so that 1.5.1
+        can still open this database if 1.5.2 has to be rolled back
+        (docs/testing.md); a later release can drop it.
 
-        `config_columns` is server_config's columns as they were read, so a
-        machine the database predates has nothing to convert and keeps the x1
-        its new column defaults to. Gated on introspection, since the drop is
-        visible in the schema, and in one transaction, so an interrupted run
-        leaves the old columns to be converted again."""
+        `config_columns` is server_config's columns as they were read, and is
+        added to here. A cap is converted only while its machine has no
+        multiplier column, or every start would undo what the Mayor has set
+        since. Adding the column and filling it are one transaction, so an
+        interrupted run leaves neither and is done again. A machine the database
+        predates has nothing to convert and gets its x1 with the plain adds."""
         from data.materials import nearest_queue_multiplier
 
-        machines = [m for m in cls._MACHINES if f"{m}_max_queue" in config_columns]
+        machines = [
+            m for m in cls._MACHINES
+            if f"{m}_max_queue" in config_columns and f"{m}_queue_multiplier" not in config_columns
+        ]
         if not machines:
             return
         conn.execute("BEGIN")
         try:
             for machine in machines:
+                conn.execute(
+                    f"ALTER TABLE server_config ADD COLUMN {machine}_queue_multiplier INTEGER NOT NULL DEFAULT 1"
+                )
                 limits = conn.execute(
                     f"SELECT DISTINCT {machine}_max_queue FROM server_config"
                 ).fetchall()
@@ -1350,11 +1359,11 @@ class Database(_Executor):
                         f"WHERE {machine}_max_queue = ?",
                         (nearest_queue_multiplier(machine, limit), limit),
                     )
-                conn.execute(f"ALTER TABLE server_config DROP COLUMN {machine}_max_queue")
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
             raise
+        config_columns.update(f"{machine}_queue_multiplier" for machine in machines)
 
     async def init_schema(self):
         """Creates all tables from schema.sql if they don't already exist.
