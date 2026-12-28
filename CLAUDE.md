@@ -400,7 +400,7 @@ projects.
 **The player market (1.4)**: `/market list` and `/market order` put players'
 own asks and bids on two per-guild books (`market_listings`, `market_orders`),
 and `/market buy`/`/market sell` route across both before falling back to the
-server (`utils/market_book.py`). Five things there are load-bearing and easy
+server (`utils/market_book.py`). Six things there are load-bearing and easy
 to break:
 
 - **Only the server's share of a sale may credit the job board.** A player-to-
@@ -412,6 +412,10 @@ to break:
   would hand back a drill that was still on the book. `drill_unavailable_reason`
   /`DRILL_AVAILABLE_SQL` in `utils/drills.py` are the one place that rule lives;
   eight call sites read them.
+- **A quantity of drills is one row each but one entry between them** (1.5.3).
+  `LISTING_ENTRY_SQL` groups a seller's identical drills at one price for the
+  slot count and `/market entries`; `drill_entry_rows` is the same rule for one
+  entry. Counting `market_listings` rows gives the wrong number of listings.
 - **Every read of either book spells `LIVE_ENTRY_SQL`** (1.4.1,
   `utils/market_book.py`). Entries expire after `MARKET_ENTRY_LIFETIME_DAYS` and
   an hourly sweep hands them back, so an expired row can sit on the book for up

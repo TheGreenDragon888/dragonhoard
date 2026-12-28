@@ -45,6 +45,7 @@ DragonCoin (users.dragoncoin_cents) is bought and sold with /exchange
 every server's currency, and /inventory shows it when there is any.
 """
 import logging
+from collections import Counter
 
 import discord
 from discord import app_commands
@@ -83,8 +84,11 @@ from utils.guild_helpers import human_member_count
 from utils.exchange import get_dragoncoin_cents
 from utils.government import format_percent, market_tax_rate, pay_market_seller
 from utils.market_book import (
+    PLAYER,
     SERVER,
-    listed_drills,
+    Fill,
+    drill_depth,
+    drill_entry_rows,
     listing_depth,
     order_depth,
     own_entries,
@@ -103,6 +107,7 @@ from utils.market_book import (
     MARKET_ENTRY_LIFETIME_DAYS,
     MAX_OPEN_LISTINGS,
     MAX_OPEN_ORDERS,
+    MarketRefusal,
     ORDERS,
     check_entry_limit,
     expire_entries,
@@ -110,6 +115,7 @@ from utils.market_book import (
     refund_order,
     return_listing,
     plan_buy,
+    plan_drill_buy,
     plan_sell,
     server_quantity,
 )
@@ -124,12 +130,13 @@ from utils.drills import (
     drill_grid_order,
     drill_grid_text,
     group_identical_drills,
-    container_name,
     drill_emoji,
+    drill_kind,
+    drill_kind_label,
     drill_label,
-    drill_short_label,
     drill_unavailable_message,
     fetch_drill,
+    matching_free_drills,
 )
 from utils.production_ledger import (
     GDP_DAY_HOURS,
@@ -265,8 +272,8 @@ ORDER_VALUE_PREFIX = "order:"
 # will render at once.
 MAX_AUTOCOMPLETE_RESULTS = 25
 
-# How many open listings or orders /market status names individually before
-# collapsing the rest into a count, mirroring DRILL_DISPLAY_LIMIT on
+# How many kinds of listed drill /market status names before collapsing the rest
+# into a count of the drills they hold, mirroring DRILL_DISPLAY_LIMIT on
 # /inventory and JOB_DISPLAY_LIMIT on the machine status embeds.
 BOOK_DISPLAY_LIMIT = 10
 
@@ -392,19 +399,27 @@ class EconomyCog(commands.Cog):
             # The first entry's id makes each notice's key unique - row ids are
             # never reused (AUTOINCREMENT) - so a rerun cannot post it twice.
             keys: dict[int, str] = {}
+            drills: dict[int, list] = {}
             for listing in listings:
                 owner = listing["seller_id"]
                 keys.setdefault(owner, f"market_expired:listing:{listing['listing_id']}")
                 if listing["drill_id"] is not None:
-                    drill = await fetch_drill(tx, listing["drill_id"], owner)
-                    lines.setdefault(owner, []).append(
-                        f"**{drill_label(drill)}** is back in your inventory"
+                    drills.setdefault(owner, []).append(
+                        await fetch_drill(tx, listing["drill_id"], owner)
                     )
                 else:
                     info = get_material_info(listing["material_id"])
                     lines.setdefault(owner, []).append(
                         f"{info['emoji']} **{listing['quantity']:,} "
                         f"{material_name(info, listing['quantity'])}** back in your inventory"
+                    )
+            # Identical drills share a line: one entry can hold any number of
+            # them, and a line each could outgrow what an embed will carry.
+            for owner, rows in drills.items():
+                for drill, count in group_identical_drills(rows):
+                    lines.setdefault(owner, []).append(
+                        f"{drill_emoji(drill)} **{drill_kind_label(drill, count)}** "
+                        "back in your inventory"
                     )
             for order, refund in orders:
                 owner = order["buyer_id"]
@@ -718,7 +733,7 @@ class EconomyCog(commands.Cog):
 
         # Identical drills - same type, level and container - are one row
         # (1.5), in the material rows' "count at cheapest price" grammar, and
-        # the row buys the cheapest of them; buy again for the next. The owner
+        # the row names the cheapest of them, which is bought first. The owner
         # asked for a better way to show drill listings here, and identical
         # ones each taking a row was most of what was wrong.
         rows = await self.db.fetchall(
@@ -730,17 +745,15 @@ class EconomyCog(commands.Cog):
         )
         groups: dict[tuple, list] = {}
         for row in rows:
-            key = (row["drill_type"], row["level"], row["container_type"])
+            key = drill_kind(row)
             if key in groups:
                 groups[key][1] += 1
             else:
                 groups[key] = [row, 1]
         drills = []
         for row, count in groups.values():
-            label = f"{drill_short_label(row)}"
-            if row["container_type"]:
-                label += f" \u00b7 {container_name(row['container_type'])}"
-            label += f" - {count:,} at {format_price(player_price_total(row['price_units'], 1))}"
+            price = format_price(player_price_total(row["price_units"], 1))
+            label = f"{drill_kind_label(row)} - {count:,} at {price}"
             if search and search not in label.lower():
                 continue
             drills.append(
@@ -1010,13 +1023,13 @@ class EconomyCog(commands.Cog):
         await respond(interaction, self.db, embed=embed)
 
     @market_group.command(name="buy", description="Buy from player listings and the server's stock")
-    @app_commands.describe(item="What to buy", quantity="How many (ignored for a drill)")
+    @app_commands.describe(item="What to buy", quantity="How many")
     @app_commands.autocomplete(item=_buyable_autocomplete)
     async def market_buy(self, interaction: discord.Interaction, item: str, quantity: app_commands.Range[int, 1, MAX_MARKET_QUANTITY] = 1):
-        # A listed drill is bought by accepting its listing rather than by
-        # asking for a quantity of a type - see _buyable_autocomplete.
+        # A drill is named by one of its listings rather than by a type, since
+        # level and container matter too - see _buyable_autocomplete.
         if item.startswith(LISTING_VALUE_PREFIX):
-            await self._buy_listed_drill(interaction, item)
+            await self._buy_listed_drill(interaction, item, quantity)
             return
         # Widened from the six static choices this had until 1.4: players list
         # things the server never stocks, and buying one of those is still a
@@ -1133,7 +1146,7 @@ class EconomyCog(commands.Cog):
 
     @market_group.command(name="list", description="Offer something from your inventory to other players")
     @app_commands.describe(
-        item="What to sell", quantity="How many (ignored for a drill)", price="Asking price per unit",
+        item="What to sell", quantity="How many", price="Asking price per unit",
     )
     @app_commands.autocomplete(item=_listable_autocomplete)
     async def market_list(
@@ -1157,18 +1170,20 @@ class EconomyCog(commands.Cog):
         # body. The value need never have come from the autocomplete we offered
         # (utils/drills.py module docstring), so both halves re-validate.
         if item.startswith(DRILL_VALUE_PREFIX):
-            await self._list_drill(interaction, item, price_units)
+            await self._list_drill(interaction, item, quantity, price_units)
             return
         await self._list_material(interaction, item, quantity, price_units)
 
-    async def _buy_listed_drill(self, interaction: discord.Interaction, value: str):
-        """Accepts a drill listing: the drill changes owner, the seller is
-        paid, and the listing goes away.
+    async def _buy_listed_drill(self, interaction: discord.Interaction, value: str, quantity: int):
+        """Buys `quantity` drills identical to the one in the named listing,
+        cheapest first across every seller (1.5.3): the drills change owner,
+        the sellers are paid, and the listings go away. All or nothing, as a
+        material purchase is.
 
-        The drill keeps its level, container and identity - it is the same
+        Each drill keeps its level, container and identity - it is the same
         drills row throughout, which is the whole reason a drill is listed by
         id rather than sold as a stack. Nothing is minted or burned; this is a
-        transfer between two players, with the Market Tax held out of the
+        transfer between players, with the Market Tax held out of each
         seller's share.
         """
         try:
@@ -1189,52 +1204,68 @@ class EconomyCog(commands.Cog):
                     (listing_id, interaction.guild_id),
                 )
                 if listing is None or listing["drill_id"] is None:
-                    await interaction.response.send_message(
-                        "That listing is gone - somebody else took it, or it was withdrawn.",
-                        ephemeral=True,
+                    raise MarketRefusal(
+                        "That listing is gone - somebody else took it, or it was withdrawn."
                     )
-                    return
                 if listing["seller_id"] == interaction.user.id:
-                    await interaction.response.send_message(
-                        "That's your own listing. `/market cancel` takes it back.",
-                        ephemeral=True,
-                    )
-                    return
-
-                cost = player_price_total(listing["price_units"], 1)
-                balance = await get_currency_balance(tx, interaction.guild_id, interaction.user.id)
-                if balance < cost:
-                    await interaction.response.send_message(
-                        f"That costs {format_currency(cost, currency_emoji, True)}, but you "
-                        f"only have {format_currency(balance, currency_emoji)}.",
-                        ephemeral=True,
-                    )
-                    return
+                    raise MarketRefusal("That's your own listing. `/market cancel` takes it back.")
 
                 row = await tx.fetchone(
                     "SELECT * FROM drills WHERE drill_id = ?", (listing["drill_id"],)
                 )
+                bought = await plan_drill_buy(
+                    tx, interaction.guild_id, interaction.user.id, row, quantity
+                )
+                if len(bought) < quantity:
+                    raise MarketRefusal(
+                        f"Only {len(bought):,} of that drill {'is' if len(bought) == 1 else 'are'} "
+                        "for sale right now."
+                    )
+                # One leg per seller and price, cheapest first as planned: a
+                # seller is paid once for five drills, and the receipt says so
+                # in one line.
+                fills = [
+                    Fill(PLAYER, None, seller_id, count, price_units)
+                    for (seller_id, price_units), count in Counter(
+                        (r["seller_id"], r["price_units"]) for r in bought
+                    ).items()
+                ]
+
+                cost = fills_total(fills)
+                balance = await get_currency_balance(tx, interaction.guild_id, interaction.user.id)
+                if balance < cost:
+                    raise MarketRefusal(
+                        f"That costs {format_currency(cost, currency_emoji, True)}, but you "
+                        f"only have {format_currency(balance, currency_emoji)}."
+                    )
+
                 await deduct_currency_balance(tx, interaction.guild_id, interaction.user.id, cost)
-                await pay_market_seller(
-                    tx, interaction.guild_id, listing["seller_id"], listing["price_units"],
-                    await market_tax_rate(tx, interaction.guild_id),
-                )
-                # Guarded on listed_id so two buyers inside one write lock
-                # cannot both claim it - the same shape as the claim that
-                # listed it in the first place.
-                claimed = await tx.execute_changes(
-                    "UPDATE drills SET owner_id = ?, listed_id = NULL "
-                    "WHERE drill_id = ? AND listed_id = ?",
-                    (interaction.user.id, listing["drill_id"], listing_id),
-                )
-                if not claimed:
-                    raise InsufficientQuantity(f"drill listing {listing_id} was taken")
-                await tx.execute(
-                    "DELETE FROM market_listings WHERE listing_id = ?", (listing_id,)
-                )
+                tax_rate = await market_tax_rate(tx, interaction.guild_id)
+                for fill in fills:
+                    await pay_market_seller(
+                        tx, interaction.guild_id, fill.counterparty,
+                        fill.price_units * fill.quantity, tax_rate,
+                    )
+                for r in bought:
+                    # Guarded on listed_id so two buyers inside one write lock
+                    # cannot both claim it - the same shape as the claim that
+                    # listed it in the first place.
+                    claimed = await tx.execute_changes(
+                        "UPDATE drills SET owner_id = ?, listed_id = NULL "
+                        "WHERE drill_id = ? AND listed_id = ?",
+                        (interaction.user.id, r["drill_id"], r["listing_id"]),
+                    )
+                    if not claimed:
+                        raise InsufficientQuantity(f"drill listing {r['listing_id']} was taken")
+                    await tx.execute(
+                        "DELETE FROM market_listings WHERE listing_id = ?", (r["listing_id"],)
+                    )
                 balance_after = await get_currency_balance(
                     tx, interaction.guild_id, interaction.user.id
                 )
+        except MarketRefusal as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
         except InsufficientQuantity:
             await interaction.response.send_message(
                 "That listing was taken while this was going through - nothing was bought.",
@@ -1242,14 +1273,25 @@ class EconomyCog(commands.Cog):
             )
             return
 
+        what = f"{drill_emoji(row)} **{drill_kind_label(row, quantity)}**"
+        if quantity == 1:
+            description = f"Bought {what} from <@{fills[0].counterparty}>."
+        else:
+            description = "\n".join(
+                [f"Bought {what}.", *fill_lines(fills, currency_emoji, "from")]
+            )
         embed = build_action_receipt(
-            "\U0001F6D2 Purchase Receipt", MARKET_COLOR,
-            f"Bought {drill_emoji(row)} **{drill_label(row)}** from <@{listing['seller_id']}>.",
+            "\U0001F6D2 Purchase Receipt", MARKET_COLOR, description,
             [("Spent", currency_line(cost, balance_after, currency_emoji, gained=False))],
         )
         await respond(interaction, self.db, embed=embed)
 
-    async def _list_drill(self, interaction: discord.Interaction, item: str, price_units: int):
+    async def _list_drill(
+        self, interaction: discord.Interaction, item: str, quantity: int, price_units: int
+    ):
+        """Lists `quantity` drills identical to the named one, itself among
+        them. Each gets a listing row of its own; together they are one entry
+        (utils/market_book.py: LISTING_ENTRY_SQL)."""
         try:
             drill_id = int(item[len(DRILL_VALUE_PREFIX):])
         except ValueError:
@@ -1264,43 +1306,48 @@ class EconomyCog(commands.Cog):
 
                 row = await fetch_drill(tx, drill_id, interaction.user.id)
                 if row is None:
-                    await interaction.response.send_message(
-                        "You don't own that drill.", ephemeral=True
-                    )
-                    return
+                    raise MarketRefusal("You don't own that drill.")
                 if row["guild_id"] is not None:
-                    await interaction.response.send_message(
+                    raise MarketRefusal(
                         f"**{drill_label(row)}** is placed in a server - retract it before "
-                        f"you list it.",
-                        ephemeral=True,
+                        f"you list it."
                     )
-                    return
                 unavailable = drill_unavailable_message(row, "list it")
                 if unavailable is not None:
-                    await interaction.response.send_message(unavailable, ephemeral=True)
-                    return
+                    raise MarketRefusal(unavailable)
 
-                await check_entry_limit(tx, interaction.guild_id, interaction.user.id, LISTINGS)
+                drills = await matching_free_drills(tx, row, quantity)
+                if len(drills) < quantity:
+                    raise MarketRefusal(
+                        f"You only have {len(drills):,} of **{drill_kind_label(row)}** free to list."
+                    )
 
-                listing_id = await tx.execute(
-                    "INSERT INTO market_listings "
-                    "(guild_id, seller_id, drill_id, quantity, price_units, expires_at) "
-                    "VALUES (?, ?, ?, 1, ?, datetime('now', ?))",
-                    (interaction.guild_id, interaction.user.id, drill_id, price_units,
-                     ENTRY_LIFETIME_MODIFIER),
-                )
-                # Insert first, then claim, so listed_id always names a row
-                # that exists - the same ordering /factory upgrade uses when it
-                # queues a job before taking the drill's lock. The WHERE guard
-                # is what makes the claim atomic rather than merely checked.
-                claimed = await tx.execute_changes(
-                    f"UPDATE drills SET listed_id = ? WHERE drill_id = ? AND {DRILL_AVAILABLE_SQL}",
-                    (listing_id, drill_id),
-                )
-                if not claimed:
-                    raise InsufficientQuantity(f"drill {drill_id} was taken while listing")
+                # Drills joining an entry the player already has need no slot.
+                if not await drill_entry_rows(
+                    tx, interaction.guild_id, interaction.user.id, row, price_units
+                ):
+                    await check_entry_limit(tx, interaction.guild_id, interaction.user.id, LISTINGS)
+
+                for drill in drills:
+                    listing_id = await tx.execute(
+                        "INSERT INTO market_listings "
+                        "(guild_id, seller_id, drill_id, quantity, price_units, expires_at) "
+                        "VALUES (?, ?, ?, 1, ?, datetime('now', ?))",
+                        (interaction.guild_id, interaction.user.id, drill["drill_id"], price_units,
+                         ENTRY_LIFETIME_MODIFIER),
+                    )
+                    # Insert first, then claim, so listed_id always names a row
+                    # that exists - the same ordering /factory upgrade uses when it
+                    # queues a job before taking the drill's lock. The WHERE guard
+                    # is what makes the claim atomic rather than merely checked.
+                    claimed = await tx.execute_changes(
+                        f"UPDATE drills SET listed_id = ? WHERE drill_id = ? AND {DRILL_AVAILABLE_SQL}",
+                        (listing_id, drill["drill_id"]),
+                    )
+                    if not claimed:
+                        raise InsufficientQuantity(f"drill {drill['drill_id']} was taken while listing")
                 tax_rate = await market_tax_rate(tx, interaction.guild_id)
-        except EntryLimitReached as exc:
+        except MarketRefusal as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
         except InsufficientQuantity:
@@ -1311,12 +1358,15 @@ class EconomyCog(commands.Cog):
             )
             return
 
+        asking = format_exact_currency(player_price_total(price_units, 1), currency_emoji)
+        if quantity > 1:
+            asking += f" each ({format_price(player_price_total(price_units, quantity))} for all)"
         embed = build_action_receipt(
             "🏷️ Listed", MARKET_COLOR,
-            f"Listed {drill_emoji(row)} **{drill_label(row)}**. It comes off the market "
-            f"{entry_expiry_text()} if it hasn't sold.",
-            [("Asking", f"{format_exact_currency(player_price_total(price_units, 1), currency_emoji)}")]
-            + after_tax_field(price_units, tax_rate, currency_emoji),
+            f"Listed {drill_emoji(row)} **{drill_kind_label(row, quantity)}**. It comes off the "
+            f"market {entry_expiry_text()} if it hasn't sold.",
+            [("Asking", asking)]
+            + after_tax_field(price_units * quantity, tax_rate, currency_emoji),
             footer_note="/market cancel takes it back",
         )
         await respond(interaction, self.db, embed=embed)
@@ -1506,10 +1556,11 @@ class EconomyCog(commands.Cog):
             for row in rows:
                 price = format_price(player_price_total(row["price_units"], 1))
                 if row["material_id"] is None:
-                    what = drill_short_label(row)
-                    if row["container_type"]:
-                        what += f" · {container_name(row['container_type'])}"
-                    label = f"{verb} {what} at {price} (#{row['id']})"
+                    each = " each" if row["quantity"] > 1 else ""
+                    label = (
+                        f"{verb} {drill_kind_label(row, row['quantity'])} at {price}{each} "
+                        f"(#{row['id']})"
+                    )
                 else:
                     name = material_name(get_material_info(row["material_id"]), row["quantity"])
                     label = f"{verb} {row['quantity']:,} {name} at {price} each (#{row['id']})"
@@ -1584,14 +1635,20 @@ class EconomyCog(commands.Cog):
 
     async def _cancel_listing(self, tx, listing, currency_emoji):
         """Returns a listing's escrowed goods and deletes it, and describes
-        that as (summary, fields) for the receipt."""
-        await return_listing(tx, listing)
+        that as (summary, fields) for the receipt. A drill brings back its
+        whole entry: every identical one at the same price."""
         if listing["drill_id"] is not None:
             row = await fetch_drill(tx, listing["drill_id"], listing["seller_id"])
+            entry = await drill_entry_rows(
+                tx, listing["guild_id"], listing["seller_id"], row, listing["price_units"]
+            )
+            for member in entry:
+                await return_listing(tx, member)
             return (
                 "Your listing is off the market.",
-                [("Returned", f"{drill_emoji(row)} **{drill_label(row)}**")],
+                [("Returned", f"{drill_emoji(row)} **{drill_kind_label(row, len(entry))}**")],
             )
+        await return_listing(tx, listing)
         total = await get_user_quantity(tx, listing["seller_id"], listing["material_id"])
         return (
             "Your listing is off the market.",
@@ -1684,7 +1741,7 @@ class EconomyCog(commands.Cog):
         # show a placeholder line, and the owner found two of them made the
         # page look bloated.
         listings = await listing_depth(self.db, interaction.guild_id)
-        drills = await listed_drills(self.db, interaction.guild_id)
+        drills = await drill_depth(self.db, interaction.guild_id)
         orders = await order_depth(self.db, interaction.guild_id)
 
         listing_lines = self._depth_lines(listings, "seller") + self._drill_lines(drills)
@@ -1780,19 +1837,20 @@ class EconomyCog(commands.Cog):
         return lines
 
     def _drill_lines(self, rows) -> list[str]:
-        """One line per listed drill. Never aggregated: each is a specific
-        drill whose level and container are most of what it is worth."""
+        """One line per kind of listed drill (utils/market_book.py:
+        drill_depth): _depth_lines' line, with the drill's level and container
+        named because they are most of what it is worth."""
         lines = []
         for row in rows[:BOOK_DISPLAY_LIMIT]:
-            label = drill_short_label(row)
-            if row["container_type"]:
-                label += f" · {container_name(row['container_type'])}"
             price = format_compact_price(player_price_total(row["price_units"], 1))
+            who = f"{row['participants']} {plural('seller', row['participants'])}"
             lines.append(
-                f"{drill_emoji(row)} `{price}` · {label} · <@{row['seller_id']}>"
+                f"{drill_emoji(row)} `{price}` · {drill_kind_label(row)} · "
+                f"{row['quantity']:,} · {who}"
             )
-        if len(rows) > BOOK_DISPLAY_LIMIT:
-            lines.append(f"... and {len(rows) - BOOK_DISPLAY_LIMIT:,} more drills")
+        hidden = sum(row["quantity"] for row in rows[BOOK_DISPLAY_LIMIT:])
+        if hidden:
+            lines.append(f"... and {hidden:,} more {plural('drill', hidden)}")
         return lines
 
     # Every book line in this cog is the same shape: an id column where there
@@ -1809,16 +1867,13 @@ class EconomyCog(commands.Cog):
     def _own_entry_line(self, row, price_units: int, quantity, extra: str = "") -> str:
         """One of the caller's own rows, in the shared shape.
 
-        A drill carries its label instead of a count - its level and container
-        are most of what it is worth, which is why it was listed individually
-        rather than as a stack, and a bare "1" would not say which drill a
-        player had put up.
+        A drill carries its label, with a count when there is more than one -
+        its level and container are most of what it is worth, and a bare "1"
+        would not say which drill a player had put up.
         """
         if row["material_id"] is None:
             emoji = drill_emoji(row)
-            count = drill_short_label(row)
-            if row["container_type"]:
-                count += f" · {container_name(row['container_type'])}"
+            count = drill_kind_label(row, quantity)
         else:
             emoji = get_material_info(row["material_id"])["emoji"]
             count = f"{quantity:,}"

@@ -52,6 +52,7 @@ from data.materials import (
 )
 from database.db import InsufficientQuantity
 from utils.db_helpers import adjust_currency_balance, adjust_user_quantity, get_server_stock
+from utils.drills import drill_kind
 
 # What a fill came from. The server is a source like any other here, which is
 # the whole point of the 1.4 model - it just happens to be the one with an
@@ -167,6 +168,25 @@ async def plan_buy(db, guild_id: int, buyer_id: int, material_id: str, quantity:
     return fills, remaining
 
 
+async def plan_drill_buy(db, guild_id: int, buyer_id: int, drill_row, quantity: int):
+    """The listings to buy `quantity` drills identical to this one from,
+    cheapest first. Fewer rows than asked for means the book is short.
+
+    The drill half of plan_buy, with the same order and the same skipping of
+    the buyer's own listings. Rows rather than Fills because each drill has to
+    be claimed by id.
+    """
+    drill_type, level, container_type = drill_kind(drill_row)
+    return await db.fetchall(
+        "SELECT l.listing_id, l.drill_id, l.seller_id, l.price_units "
+        "FROM market_listings l JOIN drills d ON d.drill_id = l.drill_id "
+        f"WHERE l.guild_id = ? AND l.seller_id != ? AND l.{LIVE_ENTRY_SQL} "
+        "AND d.drill_type = ? AND d.level = ? AND d.container_type IS ? "
+        "ORDER BY l.price_units ASC, l.created_at ASC, l.listing_id ASC LIMIT ?",
+        (guild_id, buyer_id, drill_type, level, container_type, quantity),
+    )
+
+
 async def plan_sell(db, guild_id: int, seller_id: int, material_id: str, quantity: int):
     """How to sell `quantity` units, dearest bid first, as (fills, short).
 
@@ -251,6 +271,17 @@ ENTRY_LIFETIME_MODIFIER = f"+{MARKET_ENTRY_LIFETIME_DAYS} days"
 # as utils/drills.py: DRILL_AVAILABLE_SQL.
 LIVE_ENTRY_SQL = "expires_at > datetime('now')"
 
+# What makes listing rows ONE entry, as a GROUP BY over market_listings l LEFT
+# JOIN drills d. A material row is an entry by itself. A drill always has a row
+# of its own (schema.sql: drills.listed_id names it), so a quantity of drills
+# is that many rows, and the seller's identical drills at one price are one
+# entry between them (1.5.3). The slot count and /market entries both group by
+# this, so they cannot disagree.
+LISTING_ENTRY_SQL = (
+    "CASE WHEN l.drill_id IS NULL THEN l.listing_id END, "
+    "d.drill_type, d.level, d.container_type, l.price_units"
+)
+
 # How many open entries one player may have on each of a server's books at
 # once (1.4.1). Per server, like the books themselves, and one limit per book
 # rather than one shared between them. An entry stops counting when it fills
@@ -262,31 +293,39 @@ MAX_OPEN_ORDERS = 5
 LISTINGS = "listings"
 ORDERS = "orders"
 
-_ENTRY_LIMITS = {
-    LISTINGS: (MAX_OPEN_LISTINGS, "market_listings", "seller_id"),
-    ORDERS: (MAX_OPEN_ORDERS, "market_orders", "buyer_id"),
-}
+_ENTRY_LIMITS = {LISTINGS: MAX_OPEN_LISTINGS, ORDERS: MAX_OPEN_ORDERS}
 
 
-class EntryLimitReached(Exception):
-    """Raised by check_entry_limit, carrying the refusal to show the player.
+class MarketRefusal(Exception):
+    """Raised inside a transaction, carrying the refusal to show the player.
 
     An exception rather than a return value because the check has to run
-    inside the transaction that inserts the entry - that is what stops two
-    commands sent at once both getting in as the fifth - and the refusal has to
-    be sent after it closes, since a Discord call must never be awaited while
-    the write lock is held (database/db.py: Database.transaction).
+    inside the transaction that acts on it, and the refusal has to be sent
+    after it closes, since a Discord call must never be awaited while the write
+    lock is held (database/db.py: Database.transaction).
     """
+
+
+class EntryLimitReached(MarketRefusal):
+    """Raised by check_entry_limit. Running inside the inserting transaction is
+    what stops two commands sent at once both getting in as the fifth."""
 
 
 async def open_entry_count(db, guild_id: int, user_id: int, book: str) -> int:
     """How many entries this player has on one of this server's books."""
-    _, table, owner = _ENTRY_LIMITS[book]
-    row = await db.fetchone(
-        f"SELECT COUNT(*) AS n FROM {table} WHERE guild_id = ? AND {owner} = ? "
-        f"AND {LIVE_ENTRY_SQL}",
-        (guild_id, user_id),
-    )
+    if book == LISTINGS:
+        query = (
+            "SELECT COUNT(*) AS n FROM (SELECT 1 FROM market_listings l "
+            "LEFT JOIN drills d ON d.drill_id = l.drill_id "
+            f"WHERE l.guild_id = ? AND l.seller_id = ? AND l.{LIVE_ENTRY_SQL} "
+            f"GROUP BY {LISTING_ENTRY_SQL})"
+        )
+    else:
+        query = (
+            "SELECT COUNT(*) AS n FROM market_orders WHERE guild_id = ? AND buyer_id = ? "
+            f"AND {LIVE_ENTRY_SQL}"
+        )
+    row = await db.fetchone(query, (guild_id, user_id))
     return row["n"]
 
 
@@ -298,12 +337,27 @@ async def check_entry_limit(tx, guild_id: int, user_id: int, book: str) -> None:
     A player who had more than the limit before it existed keeps what they
     have; they simply can't add another until they are under it.
     """
-    limit, _, _ = _ENTRY_LIMITS[book]
+    limit = _ENTRY_LIMITS[book]
     if await open_entry_count(tx, guild_id, user_id, book) >= limit:
         raise EntryLimitReached(
             f"You already have {limit} {book} on this server, which is the limit. "
             f"`/market entries` shows them; `/market cancel` takes one back."
         )
+
+
+async def drill_entry_rows(db, guild_id: int, seller_id: int, drill_row, price_units: int):
+    """Every live listing row in one drill entry (LISTING_ENTRY_SQL): this
+    seller's drills identical to `drill_row` at this price. Empty when there is
+    no such entry."""
+    drill_type, level, container_type = drill_kind(drill_row)
+    return await db.fetchall(
+        "SELECT l.* FROM market_listings l JOIN drills d ON d.drill_id = l.drill_id "
+        f"WHERE l.guild_id = ? AND l.seller_id = ? AND l.{LIVE_ENTRY_SQL} "
+        "AND l.price_units = ? "
+        "AND d.drill_type = ? AND d.level = ? AND d.container_type IS ? "
+        "ORDER BY l.listing_id",
+        (guild_id, seller_id, price_units, drill_type, level, container_type),
+    )
 
 
 async def consume_listing(tx, listing_id: int, quantity: int) -> None:
@@ -381,8 +435,8 @@ async def listing_depth(db, guild_id: int):
     things a buyer actually wants next to the price: how much is on offer at
     all, and whether it is one person or a market.
 
-    Drill listings are excluded (material_id IS NULL) - each is unique, so
-    there is nothing to aggregate and they are rendered individually.
+    Drill listings are excluded (material_id IS NULL): drill_depth aggregates
+    those, by kind.
     """
     rows = await db.fetchall(
         "SELECT material_id, SUM(quantity) AS quantity, MIN(price_units) AS price_units, "
@@ -410,34 +464,44 @@ async def order_depth(db, guild_id: int):
     }
 
 
-async def listed_drills(db, guild_id: int):
-    """Every drill on this server's book, cheapest first, carrying the drill's
-    own columns so it can be named by what it is. Each is unique, so these are
-    never aggregated."""
+async def drill_depth(db, guild_id: int):
+    """The listed drills aggregated per kind (utils/drills.py: drill_kind),
+    cheapest first: listing_depth's figures, on rows that also carry the drill's
+    own columns so it can be named by what it is.
+
+    One line per drill until 1.5.3, when the owner asked for identical ones to
+    share a line."""
     return await db.fetchall(
-        "SELECT l.listing_id, l.seller_id, l.price_units, d.drill_type, d.level, "
-        "       d.container_type "
+        "SELECT d.drill_type, d.level, d.container_type, COUNT(*) AS quantity, "
+        "       MIN(l.price_units) AS price_units, "
+        "       COUNT(DISTINCT l.seller_id) AS participants "
         "FROM market_listings l JOIN drills d ON d.drill_id = l.drill_id "
         f"WHERE l.guild_id = ? AND l.{LIVE_ENTRY_SQL} "
-        "ORDER BY l.price_units ASC, l.listing_id ASC",
+        "GROUP BY d.drill_type, d.level, d.container_type "
+        "ORDER BY MIN(l.price_units) ASC, MIN(l.listing_id) ASC",
         (guild_id,),
     )
 
 
 async def own_entries(db, guild_id: int, user_id: int):
-    """This player's own open listings and orders, as (kind, id, material_id,
-    drill_type, quantity, price_units) rows.
+    """This player's own open listings and orders, one row per entry.
 
     Feeds /market entries and /market cancel's autocomplete. Aggregating the
     books by material (listing_depth) removed the last place a player could
     see their own entries one by one, so this puts them back.
+
+    A drill entry can be several listing rows (LISTING_ENTRY_SQL). Its id is
+    the highest of theirs because plan_drill_buy sells the lowest first, so the
+    id a player was shown stays good until the entry is gone. Its expiry is the
+    earliest: drills added to an entry later keep their own full lifetime.
     """
     listings = await db.fetchall(
-        "SELECT l.listing_id AS id, l.material_id, l.quantity, l.price_units, "
-        "       l.expires_at, d.drill_type, d.level, d.container_type "
+        "SELECT MAX(l.listing_id) AS id, l.material_id, SUM(l.quantity) AS quantity, "
+        "       l.price_units, MIN(l.expires_at) AS expires_at, "
+        "       d.drill_type, d.level, d.container_type "
         "FROM market_listings l LEFT JOIN drills d ON d.drill_id = l.drill_id "
         f"WHERE l.guild_id = ? AND l.seller_id = ? AND l.{LIVE_ENTRY_SQL} "
-        "ORDER BY l.listing_id",
+        f"GROUP BY {LISTING_ENTRY_SQL} ORDER BY id",
         (guild_id, user_id),
     )
     orders = await db.fetchall(

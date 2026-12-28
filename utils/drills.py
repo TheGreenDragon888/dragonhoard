@@ -116,6 +116,11 @@ def drill_grid_cell(drill_row, count: int = 1, width: int = 0) -> str:
     return f"{drill_emoji(drill_row)}{slot}`{text}`"
 
 
+def drill_kind(drill_row) -> tuple:
+    """What makes two unplaced drills identical: type, level and container."""
+    return (drill_row["drill_type"], drill_row["level"], drill_row["container_type"])
+
+
 def group_identical_drills(drill_rows) -> list:
     """(first row, count) for each set of identical drills - same type, level
     and container - in the order each set first appears.
@@ -125,7 +130,7 @@ def group_identical_drills(drill_rows) -> list:
     them all."""
     groups: dict[tuple, list] = {}
     for row in drill_rows:
-        key = (row["drill_type"], row["level"], row["container_type"])
+        key = drill_kind(row)
         if key in groups:
             groups[key][1] += 1
         else:
@@ -157,6 +162,16 @@ def drill_short_label(drill_row) -> str:
     that was just swapped out, or call a drill "inventory" in the same breath as
     announcing it was placed."""
     return f"{drill_name(drill_row)} Lv.{drill_row['level']}"
+
+
+def drill_kind_label(drill_row, count: int = 1) -> str:
+    """A drill's kind (drill_kind) in words, and how many of it there are when
+    there is more than one. What the player market calls a drill: one that is
+    listed has no location or fill worth saying."""
+    label = drill_short_label(drill_row)
+    if drill_row["container_type"]:
+        label += f" · {container_name(drill_row['container_type'])}"
+    return label + (f" ×{count:,}" if count > 1 else "")
 
 
 # What a drill being unavailable is CALLED, per column that can make it so.
@@ -263,6 +278,21 @@ async def fetch_drill(db: Database, drill_id: int, owner_id: int):
     return await db.fetchone(
         "SELECT * FROM drills WHERE drill_id = ? AND owner_id = ?",
         (drill_id, owner_id),
+    )
+
+
+async def matching_free_drills(db, drill_row, limit: int):
+    """Up to `limit` of the owner's unplaced, available drills identical to
+    this one, itself first. For a command that takes a quantity of drills: the
+    player picked one row out of a set drill_choices shows as a single line."""
+    drill_type, level, container_type = drill_kind(drill_row)
+    return await db.fetchall(
+        "SELECT * FROM drills WHERE owner_id = ? AND guild_id IS NULL "
+        f"AND {DRILL_AVAILABLE_SQL} "
+        "AND drill_type = ? AND level = ? AND container_type IS ? "
+        "ORDER BY drill_id != ?, drill_id LIMIT ?",
+        (drill_row["owner_id"], drill_type, level, container_type,
+         drill_row["drill_id"], limit),
     )
 
 

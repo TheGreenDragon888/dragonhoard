@@ -70,6 +70,29 @@ def _add(version: ChangelogVersion):
 
 
 _add(ChangelogVersion(
+    version="1.5.3",
+    released="2026-12-27",
+    emoji="🏷️",
+    color=MARKET_COLOR,
+    summary="List and buy identical drills by the stack",
+    headline="Identical drills can now be listed and bought together.",
+    entries=(
+        ChangelogEntry(
+            "🏷️ Drills By Quantity",
+            "`/market list` and `/market buy` now take a quantity for drills. Buying takes the "
+            "cheapest first. Your identical drills at one price count as one listing, "
+            "including ones already up, and `/market cancel` returns them all.",
+        ),
+        ChangelogEntry(
+            "🔧 Smaller Changes",
+            "- `/market status` shows identical drills on one line: the cheapest price, how many, and "
+            "how many sellers.",
+        ),
+    ),
+))
+
+
+_add(ChangelogVersion(
     version="1.5.2",
     released="2026-12-21",
     emoji="📈",

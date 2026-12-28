@@ -43,10 +43,12 @@ from utils.db_helpers import (
 from utils.drills import release_stale_drill_locks
 from utils.job_board import ensure_todays_job
 from utils.market_book import (
+    LISTINGS,
     MARKET_ENTRY_LIFETIME_DAYS,
     MAX_OPEN_LISTINGS,
     MAX_OPEN_ORDERS,
     guilds_with_expired_entries,
+    open_entry_count,
     permanent_material_error,
     server_only_error,
 )
@@ -151,10 +153,20 @@ class MarketTestCase(unittest.IsolatedAsyncioTestCase):
             (GUILD, user, material_id, quantity, player_price_units(price)),
         )
 
-    async def list_drill_directly(self, user, price):
-        drill_id = await self.db.execute(
-            "INSERT INTO drills (guild_id, owner_id, drill_type, level, container_type) "
-            "VALUES (NULL, ?, 'diamond_drill', 5, 'diamond_container')", (user,)
+    async def make_drills(self, user, count=1, drill_type="iron_drill", level=1,
+                          container=None, guild_id=None):
+        """`count` identical drills, as a list of their ids."""
+        return [
+            await self.db.execute(
+                "INSERT INTO drills (guild_id, owner_id, drill_type, level, container_type) "
+                "VALUES (?, ?, ?, ?, ?)", (guild_id, user, drill_type, level, container)
+            )
+            for _ in range(count)
+        ]
+
+    async def list_drill_directly(self, user, price, level=5):
+        [drill_id] = await self.make_drills(
+            user, 1, "diamond_drill", level, "diamond_container"
         )
         listing_id = await self.db.execute(
             "INSERT INTO market_listings (guild_id, seller_id, drill_id, quantity, price_units, expires_at) "
@@ -611,10 +623,13 @@ class EntryLimitTests(MarketTestCase):
             "INSERT INTO drills (guild_id, owner_id, drill_type, level) "
             "VALUES (NULL, ?, 'iron_drill', 1)", (ALICE,)
         )
-        interaction = await self.list_item(ALICE, f"drill:{other}", 50.0)
+        interaction = await self.list_item(ALICE, f"drill:{other}", 51.0)
         self.assertIn("5 listings", interaction.sent or "")
         row = await self.db.fetchone("SELECT listed_id FROM drills WHERE drill_id = ?", (other,))
         self.assertIsNone(row["listed_id"], "the refused drill is not escrowed")
+
+        # At the first one's price it joins that entry, so it needs no slot.
+        self.assertIsNone((await self.list_item(ALICE, f"drill:{other}", 50.0)).sent)
 
     async def test_cancelling_one_frees_a_slot(self):
         await self.fill_listings()
@@ -1176,6 +1191,236 @@ class ListedDrillTests(MarketTestCase):
         self.assertIn("don't own that drill", i.sent or "")
 
 
+class DrillQuantityTests(MarketTestCase):
+    """Identical drills listed, shown, bought and cancelled as a quantity
+    (1.5.3). Each is still a listing row of its own; one seller's at one price
+    are one entry between them."""
+
+    CAROL = 333
+
+    async def listed(self):
+        rows = await self.db.fetchall(
+            "SELECT d.drill_id FROM market_listings l JOIN drills d "
+            "ON d.drill_id = l.drill_id AND d.listed_id = l.listing_id ORDER BY d.drill_id"
+        )
+        self.assertEqual(
+            len(rows),
+            (await self.db.fetchone("SELECT COUNT(*) AS n FROM market_listings"))["n"],
+            "every listing row and its drill point at each other",
+        )
+        return [r["drill_id"] for r in rows]
+
+    async def owned(self, user):
+        rows = await self.db.fetchall(
+            "SELECT drill_id FROM drills WHERE owner_id = ? AND listed_id IS NULL", (user,)
+        )
+        return {r["drill_id"] for r in rows}
+
+    async def page(self, command, user=ALICE):
+        interaction = FakeInteraction(user)
+        await command.callback(self.cog, interaction)
+        return self.embed(interaction)
+
+    @staticmethod
+    def embed(interaction):
+        kwargs = interaction.response.send_message.call_args.kwargs
+        return (kwargs.get("embeds") or [kwargs["embed"]])[0]
+
+    async def lines(self, command, user=ALICE):
+        embed = await self.page(command, user)
+        return "\n".join(
+            f.value for f in embed.fields if f.name.startswith("Listings")
+        ).splitlines()
+
+    async def balance(self, user):
+        return await get_currency_balance(self.db, GUILD, user)
+
+    # -- listing --------------------------------------------------------------
+
+    async def test_listing_takes_exactly_that_many_with_the_one_picked(self):
+        ids = await self.make_drills(ALICE, 5)
+        i = await self.list_item(ALICE, f"drill:{ids[3]}", 50.0, 3)
+        self.assertIsNone(i.sent)
+        self.assertEqual(await self.listed(), [ids[0], ids[1], ids[3]])
+        text = str(self.embed(i).to_dict())
+        self.assertIn("Iron Drill Lv.1 ×3", text)
+        self.assertIn("150.00 for all", text)
+
+    async def test_listing_more_than_you_have_lists_none(self):
+        ids = await self.make_drills(ALICE, 2)
+        i = await self.list_item(ALICE, f"drill:{ids[0]}", 50.0, 3)
+        self.assertIn("only have 2", i.sent or "")
+        self.assertEqual(await self.listed(), [])
+
+    async def test_only_free_identical_drills_of_your_own_are_taken(self):
+        [picked] = await self.make_drills(ALICE)
+        await self.make_drills(ALICE, level=2)
+        await self.make_drills(ALICE, container="iron_container")
+        await self.make_drills(ALICE, drill_type="steel_drill")
+        await self.make_drills(ALICE, guild_id=GUILD)
+        await self.make_drills(BOB)
+        [locked] = await self.make_drills(ALICE)
+        await self.db.execute("UPDATE drills SET locked_job_id = 1 WHERE drill_id = ?", (locked,))
+        i = await self.list_item(ALICE, f"drill:{picked}", 50.0, 2)
+        self.assertIn("only have 1", i.sent or "")
+        self.assertEqual(await self.listed(), [])
+
+    async def test_a_container_is_part_of_the_match(self):
+        ids = await self.make_drills(ALICE, 2, container="iron_container")
+        await self.make_drills(ALICE)
+        await self.list_item(ALICE, f"drill:{ids[0]}", 50.0, 2)
+        self.assertEqual(await self.listed(), ids)
+
+    # -- one entry ------------------------------------------------------------
+
+    async def test_a_quantity_is_one_entry_however_it_was_listed(self):
+        ids = await self.make_drills(ALICE, 10)
+        await self.list_item(ALICE, f"drill:{ids[0]}", 50.0, 5)
+        for drill_id in ids[5:]:
+            self.assertIsNone((await self.list_item(ALICE, f"drill:{drill_id}", 50.0)).sent)
+        self.assertEqual(await open_entry_count(self.db, GUILD, ALICE, LISTINGS), 1)
+        embed = await self.page(EconomyCog.market_entries)
+        self.assertTrue(any(f.name.startswith("Listings · 1/5") for f in embed.fields))
+        [line] = await self.lines(EconomyCog.market_entries)
+        self.assertIn("Iron Drill Lv.1 ×10", line)
+
+    async def test_another_price_kind_or_stack_is_another_entry(self):
+        ids = await self.make_drills(ALICE, 2)
+        [level_two] = await self.make_drills(ALICE, level=2)
+        await self.list_item(ALICE, f"drill:{ids[0]}", 50.0)
+        await self.list_item(ALICE, f"drill:{ids[1]}", 60.0)
+        await self.list_item(ALICE, f"drill:{level_two}", 50.0)
+        # Two stacks of one material at one price stay two listings.
+        await adjust_user_quantity(self.db, ALICE, "wiring", 2)
+        await self.list_item(ALICE, "wiring", 50.0, 1)
+        await self.list_item(ALICE, "wiring", 50.0, 1)
+        self.assertEqual(await open_entry_count(self.db, GUILD, ALICE, LISTINGS), 5)
+        self.assertEqual(len(await self.lines(EconomyCog.market_entries)), 5)
+
+    # -- the status page ------------------------------------------------------
+
+    async def test_status_has_one_line_per_kind(self):
+        """The market the owner reported: one at 2,000 and five at 3,000."""
+        [cheap] = await self.make_drills(ALICE, 1, "obsidian_drill", 3)
+        dear = await self.make_drills(BOB, 5, "obsidian_drill", 3)
+        [fitted] = await self.make_drills(BOB, 1, "obsidian_drill", 3, "iron_container")
+        await self.list_item(ALICE, f"drill:{cheap}", 2000.0)
+        await self.list_item(BOB, f"drill:{dear[0]}", 3000.0, 5)
+        await self.list_item(BOB, f"drill:{fitted}", 4000.0)
+        first, second = await self.lines(EconomyCog.market_status)
+        self.assertTrue(first.endswith("`2.000K` · Obsidian Drill Lv.3 · 6 · 2 sellers"), first)
+        self.assertTrue(
+            second.endswith("`4.000K` · Obsidian Drill Lv.3 · Iron Container · 1 · 1 seller"), second
+        )
+
+    async def test_the_overflow_line_counts_drills_not_kinds(self):
+        for level in range(1, BOOK_DISPLAY_LIMIT + 3):
+            for _ in range(2):
+                await self.list_drill_directly(BOB, 100.0 * level, level=level)
+        lines = await self.lines(EconomyCog.market_status)
+        self.assertEqual(len(lines), BOOK_DISPLAY_LIMIT + 1)
+        self.assertEqual(lines[-1], "... and 4 more drills")
+
+    # -- buying ---------------------------------------------------------------
+
+    async def build_book(self):
+        """Bob: one of his own at 10. Alice: two at 30. Carol: two at 20."""
+        await ensure_user_row(self.db, self.CAROL)
+        [own] = await self.make_drills(BOB)
+        alices = await self.make_drills(ALICE, 2)
+        carols = await self.make_drills(self.CAROL, 2)
+        await self.list_item(BOB, f"drill:{own}", 10.0)
+        await self.list_item(ALICE, f"drill:{alices[0]}", 30.0, 2)
+        await self.list_item(self.CAROL, f"drill:{carols[0]}", 20.0, 2)
+        row = await self.db.fetchone("SELECT listed_id FROM drills WHERE drill_id = ?", (carols[0],))
+        return own, alices, carols, f"listing:{row['listed_id']}"
+
+    async def test_buying_takes_the_cheapest_first_and_pays_each_seller(self):
+        own, alices, carols, value = await self.build_book()
+        await self.db.execute(
+            "UPDATE server_config SET market_tax_percent = 10 WHERE guild_id = ?", (GUILD,)
+        )
+        await adjust_currency_balance(self.db, GUILD, BOB, 100.0)
+        before = await self.totals()
+        supply = await circulating_currency_for(self.db, GUILD)
+
+        i = await self.buy(BOB, value, 3)
+
+        self.assertIsNone(i.sent)
+        self.assertEqual(await self.owned(BOB), {*carols, alices[0]})
+        self.assertEqual(await self.listed(), [own, alices[1]], "his own is skipped")
+        self.assertAlmostEqual(await self.balance(BOB), 30.0)
+        self.assertAlmostEqual(await self.balance(self.CAROL), 36.0)
+        self.assertAlmostEqual(await self.balance(ALICE), 27.0)
+        self.assertEqual(await self.totals(), before)
+        self.assertAlmostEqual(await circulating_currency_for(self.db, GUILD), supply)
+        text = self.embed(i).description
+        self.assertIn("Iron Drill Lv.1 ×3", text)
+        self.assertIn(f"**2** from <@{self.CAROL}>", text)
+        self.assertIn(f"**1** from <@{ALICE}>", text)
+
+    async def test_too_few_on_sale_buys_none(self):
+        _, _, _, value = await self.build_book()
+        await adjust_currency_balance(self.db, GUILD, BOB, 1000.0)
+        i = await self.buy(BOB, value, 5)
+        self.assertIn("Only 4", i.sent or "")
+        self.assertEqual(await self.owned(BOB), set())
+        self.assertAlmostEqual(await self.balance(BOB), 1000.0)
+
+    async def test_too_little_currency_buys_none(self):
+        _, _, _, value = await self.build_book()
+        await adjust_currency_balance(self.db, GUILD, BOB, 69.0)
+        i = await self.buy(BOB, value, 3)
+        self.assertIn("70.00", i.sent or "")
+        self.assertEqual(await self.owned(BOB), set())
+        self.assertEqual(len(await self.listed()), 5)
+
+    async def test_an_expired_listing_is_not_part_of_the_quantity(self):
+        _, alices, _, value = await self.build_book()
+        await self.db.execute(
+            "UPDATE market_listings SET expires_at = datetime('now', '-1 minute') "
+            "WHERE drill_id = ?", (alices[0],)
+        )
+        await adjust_currency_balance(self.db, GUILD, BOB, 1000.0)
+        self.assertIn("Only 3", (await self.buy(BOB, value, 4)).sent or "")
+
+    # -- taking them back -----------------------------------------------------
+
+    async def test_cancelling_returns_the_whole_entry_and_nothing_else(self):
+        ids = await self.make_drills(ALICE, 4)
+        await self.list_item(ALICE, f"drill:{ids[0]}", 50.0, 3)
+        await self.list_item(ALICE, f"drill:{ids[3]}", 60.0)
+        choices = await self.cog._cancellable_autocomplete(FakeInteraction(ALICE), "")
+        self.assertEqual(len(choices), 2)
+        self.assertTrue(choices[0].name.startswith("Selling Iron Drill Lv.1 ×3 at 50.00 each"))
+        i = await self.cancel(ALICE, choices[0].value)
+        self.assertIn("×3", str(self.embed(i).to_dict()))
+        self.assertEqual(await self.listed(), [ids[3]])
+
+    async def test_an_id_shown_before_a_sale_still_cancels_what_is_left(self):
+        ids = await self.make_drills(ALICE, 3)
+        await self.list_item(ALICE, f"drill:{ids[0]}", 50.0, 3)
+        [choice] = await self.cog._cancellable_autocomplete(FakeInteraction(ALICE), "")
+        await adjust_currency_balance(self.db, GUILD, BOB, 100.0)
+        await self.buy(BOB, choice.value, 2)
+        self.assertIsNone((await self.cancel(ALICE, choice.value)).sent)
+        self.assertEqual(await self.listed(), [])
+        self.assertEqual(await self.owned(ALICE), {ids[2]})
+
+    async def test_expiry_returns_every_one_in_one_line(self):
+        ids = await self.make_drills(ALICE, 5)
+        await self.list_item(ALICE, f"drill:{ids[0]}", 50.0, 5)
+        await self.db.execute("UPDATE market_listings SET expires_at = datetime('now', '-1 minute')")
+        await self.cog._expire_guild_entries(GUILD)
+        self.assertEqual(await self.owned(ALICE), set(ids))
+        self.assertEqual(await self.listed(), [])
+        [notice] = await self.db.fetchall(
+            "SELECT body FROM user_notifications WHERE user_id = ?", (ALICE,)
+        )
+        self.assertEqual(notice["body"].count("Iron Drill"), 1)
+        self.assertIn("×5", notice["body"])
+
+
 class GuildRemovalTests(MarketTestCase):
     async def test_leaving_a_server_returns_every_escrow(self):
         mining = MiningCog.__new__(MiningCog)
@@ -1451,9 +1696,11 @@ class EmbedBudgetTests(MarketTestCase):
         for material_id in LISTABLE:
             await self.list_directly(BOB, material_id, 1000, 1000.0)
             await self.order_directly(ALICE, material_id, 50, 500.0)
-        # More drills than the field will name, so the "and N more" line is in.
-        for _ in range(BOOK_DISPLAY_LIMIT + 5):
-            await self.list_drill_directly(BOB, 50000.0)
+        # More kinds of drill than the field will name, so the "and N more" line
+        # is in.
+        for level in range(1, BOOK_DISPLAY_LIMIT + 6):
+            for _ in range(2):
+                await self.list_drill_directly(BOB, 50000.0, level=level)
 
     async def render(self):
         interaction = FakeInteraction(ALICE)

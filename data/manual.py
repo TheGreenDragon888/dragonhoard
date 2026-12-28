@@ -371,7 +371,8 @@ _add(ManualSection(
         "Ores and smelted metals trade only with the server. Gemstones, components, containers "
         "and drills trade only between players. Exotic Matter can't be traded at all.",
         f"You can have {MAX_OPEN_LISTINGS} listings and {MAX_OPEN_ORDERS} orders per server, "
-        f"each lasting {MARKET_ENTRY_LIFETIME_DAYS} days.",
+        f"each lasting {MARKET_ENTRY_LIFETIME_DAYS} days. Your identical drills at one price "
+        "count as one listing.",
         "Trades between players may carry the Market Tax, paid by the seller "
         "(`/help government`).",
     ),

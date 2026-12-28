@@ -177,6 +177,8 @@ reads one page having learned the other:
 ```
 `#3` <:Wiring:…> `0.7200` · 100 · `72.000` held · expires in 3 days   (entries: id first)
       <:Wiring:…> `0.7200` · 100 · 1 seller                            (status: no id)
+`#9` <:RubyDrill:…> `900.00` · Ruby Drill Lv.2 ×5 · expires in 3 days  (entries: drills)
+      <:RubyDrill:…> `900.00` · Ruby Drill Lv.2 · 5 · 1 seller         (status: drills)
       <:IronOre:…> `0.01` `0.02` · 9,000                               (status: the server's row)
 ```
 
@@ -191,8 +193,9 @@ text, so including it shifts every column after it by a different amount on
 each line and defeats the alignment the compact price exists to provide;
 custom emoji all render at one fixed size, which is why they can lead a
 column and a name cannot. A listed drill is the exception and carries its
-level and container instead of a count, because those are most of what one is
-worth and a bare "1" would not say which drill was on offer.
+name, level and container before its count, because those are most of what one is
+worth and a bare "1" would not say which drill was on offer. Identical drills
+share a line on both pages (1.5.3).
 
 ## Inventory drill grid
 

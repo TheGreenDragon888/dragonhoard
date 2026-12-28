@@ -466,8 +466,9 @@ people have undercut each other, the five rows behind the leader tell a reader
 nothing they can act on while crowding out every other material. It also bounds
 the field by the number of materials rather than the number of rows, which is
 what stops a heavily-traded material hiding the rest behind an "... and N
-more". Listed drills are the exception and are shown individually, because each
-is a specific drill whose level and container are most of its value.
+more". Listed drills are aggregated the same way, per kind: same type, level and
+container, since the last two are most of a drill's value. They had a line each
+until 1.5.3, when the owner asked for identical ones to share one.
 
 A player's OWN entries are a separate page, `/market entries`, rather than a
 field on the same embed. The two answer different questions — what the market
@@ -483,6 +484,16 @@ books themselves. An entry stops counting when it fills completely or is
 cancelled; a partly filled one still counts. Players who already had more when
 the limit arrived kept them, and simply cannot add another until they are under
 it. `/market entries` shows each count against its limit.
+
+A quantity of drills is one listing, as a stack of materials is (1.5.3, the
+owner's call). Each drill still has a row of its own in `market_listings`, which
+is what `drills.listed_id` points at; the seller's identical drills at one price
+are counted, shown and cancelled together (`LISTING_ENTRY_SQL`). So adding more
+of the same drill at the same price needs no slot, even at the limit. Drills
+added later keep their own 30 days, and `/market entries` shows the earliest.
+
+`/market buy` takes a quantity of drills as it does of materials: cheapest first
+across every seller, all or nothing.
 
 **Escrow.** A listing holds its goods and an order holds its currency from the
 moment it is placed: the goods leave the seller's inventory, the currency
