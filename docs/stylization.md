@@ -195,7 +195,7 @@ custom emoji all render at one fixed size, which is why they can lead a
 column and a name cannot. A listed drill is the exception and carries its
 name, level and container before its count, because those are most of what one is
 worth and a bare "1" would not say which drill was on offer. Identical drills
-share a line on both pages (1.5.3).
+share a line on both pages (1.5.2 hotfix).
 
 ## Inventory drill grid
 

@@ -412,7 +412,7 @@ to break:
   would hand back a drill that was still on the book. `drill_unavailable_reason`
   /`DRILL_AVAILABLE_SQL` in `utils/drills.py` are the one place that rule lives;
   eight call sites read them.
-- **A quantity of drills is one row each but one entry between them** (1.5.3).
+- **A quantity of drills is one row each but one entry between them** (1.5.2 hotfix).
   `LISTING_ENTRY_SQL` groups a seller's identical drills at one price for the
   slot count and `/market entries`; `drill_entry_rows` is the same rule for one
   entry. Counting `market_listings` rows gives the wrong number of listings.

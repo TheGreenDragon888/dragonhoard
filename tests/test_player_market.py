@@ -1193,7 +1193,7 @@ class ListedDrillTests(MarketTestCase):
 
 class DrillQuantityTests(MarketTestCase):
     """Identical drills listed, shown, bought and cancelled as a quantity
-    (1.5.3). Each is still a listing row of its own; one seller's at one price
+    (1.5.2 hotfix). Each is still a listing row of its own; one seller's at one price
     are one entry between them."""
 
     CAROL = 333

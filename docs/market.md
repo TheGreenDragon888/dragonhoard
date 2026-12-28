@@ -468,7 +468,7 @@ the field by the number of materials rather than the number of rows, which is
 what stops a heavily-traded material hiding the rest behind an "... and N
 more". Listed drills are aggregated the same way, per kind: same type, level and
 container, since the last two are most of a drill's value. They had a line each
-until 1.5.3, when the owner asked for identical ones to share one.
+until a 1.5.2 hotfix, when the owner asked for identical ones to share one.
 
 A player's OWN entries are a separate page, `/market entries`, rather than a
 field on the same embed. The two answer different questions — what the market
@@ -485,7 +485,7 @@ cancelled; a partly filled one still counts. Players who already had more when
 the limit arrived kept them, and simply cannot add another until they are under
 it. `/market entries` shows each count against its limit.
 
-A quantity of drills is one listing, as a stack of materials is (1.5.3, the
+A quantity of drills is one listing, as a stack of materials is (1.5.2 hotfix, the
 owner's call). Each drill still has a row of its own in `market_listings`, which
 is what `drills.listed_id` points at; the seller's identical drills at one price
 are counted, shown and cancelled together (`LISTING_ENTRY_SQL`). So adding more

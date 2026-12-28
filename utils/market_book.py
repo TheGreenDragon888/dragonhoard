@@ -275,7 +275,7 @@ LIVE_ENTRY_SQL = "expires_at > datetime('now')"
 # JOIN drills d. A material row is an entry by itself. A drill always has a row
 # of its own (schema.sql: drills.listed_id names it), so a quantity of drills
 # is that many rows, and the seller's identical drills at one price are one
-# entry between them (1.5.3). The slot count and /market entries both group by
+# entry between them (1.5.2 hotfix). The slot count and /market entries both group by
 # this, so they cannot disagree.
 LISTING_ENTRY_SQL = (
     "CASE WHEN l.drill_id IS NULL THEN l.listing_id END, "
@@ -469,7 +469,7 @@ async def drill_depth(db, guild_id: int):
     cheapest first: listing_depth's figures, on rows that also carry the drill's
     own columns so it can be named by what it is.
 
-    One line per drill until 1.5.3, when the owner asked for identical ones to
+    One line per drill until a 1.5.2 hotfix, when the owner asked for identical ones to
     share a line."""
     return await db.fetchall(
         "SELECT d.drill_type, d.level, d.container_type, COUNT(*) AS quantity, "

@@ -1176,7 +1176,7 @@ class EconomyCog(commands.Cog):
 
     async def _buy_listed_drill(self, interaction: discord.Interaction, value: str, quantity: int):
         """Buys `quantity` drills identical to the one in the named listing,
-        cheapest first across every seller (1.5.3): the drills change owner,
+        cheapest first across every seller (1.5.2 hotfix): the drills change owner,
         the sellers are paid, and the listings go away. All or nothing, as a
         material purchase is.
 
